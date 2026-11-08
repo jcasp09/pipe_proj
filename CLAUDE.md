@@ -92,6 +92,7 @@ preppipe/
     recipe.py        # recipe data model + JSON (de)serialization
     transformers.py  # custom sklearn transformers (e.g., SentinelReplacer, PercentileClipper)
     compiler.py      # recipe -> unfitted sklearn Pipeline
+    export.py        # fit on train, transform splits, write/zip the export bundle
   app/streamlit_app.py
   api/main.py
   tests/
