@@ -1,0 +1,161 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from preppipe.profile import (
+    Severity,
+    find_numeric_sentinels,
+    find_text_sentinels,
+    profile_column,
+    profile_dataset,
+)
+from preppipe.schema import ColumnType, infer_schema
+
+NUM, CAT = ColumnType.NUMERIC, ColumnType.CATEGORICAL
+
+
+@pytest.fixture
+def train():
+    """A small training split with one known problem per column."""
+    rng = np.random.default_rng(0)
+    n = 1000
+    return pd.DataFrame(
+        {
+            # Give Me Some Credit style: counts 0-3, with 98 as a code
+            "late": np.where(np.arange(n) % 50 == 0, 98, rng.poisson(0.3, n)),
+            # UCI Air Quality style: -200 means missing
+            "co": np.where(np.arange(n) % 10 == 0, -200, rng.normal(2, 1, n)),
+            "income": np.where(np.arange(n) % 5 == 0, np.nan, rng.lognormal(8, 1, n)),
+            # UCI Diabetes style: "?" means missing
+            "race": rng.choice(["A", "B", "?"], n, p=[0.6, 0.37, 0.03]),
+            "age": rng.integers(20, 90, n),
+            "flag": ["yes"] * n,
+            "default": rng.integers(0, 2, n),
+        }
+    )
+
+
+@pytest.fixture
+def profile(train):
+    return profile_dataset(train, infer_schema(train), target="default")
+
+
+def issues_for(profile, column):
+    return {issue.kind for issue in profile.issues if issue.column == column}
+
+
+# ---------- statistics ----------
+
+
+def test_numeric_stats():
+    p = profile_column(pd.Series(np.arange(101, dtype=float), name="x"), NUM)
+    assert p.numeric.min == 0 and p.numeric.max == 100
+    assert p.numeric.percentiles == {1: 1, 5: 5, 25: 25, 50: 50, 75: 75, 95: 95, 99: 99}
+    assert p.numeric.skew == pytest.approx(0)
+    assert p.numeric.n_outliers == 0
+
+
+def test_missing_counts():
+    p = profile_column(pd.Series([1.0, np.nan, 3.0, np.nan], name="x"), NUM)
+    assert p.n_missing == 2 and p.missing_frac == 0.5
+
+
+def test_categorical_stats():
+    s = pd.Series(["a"] * 150 + ["b"] * 49 + ["c"], name="x")
+    p = profile_column(s, CAT)
+    assert p.categorical.top_values == {"a": 150, "b": 49, "c": 1}
+    assert p.categorical.n_rare == 1  # "c" is 0.5% of rows
+
+
+def test_target_and_unsupported_types_are_not_profiled(profile):
+    assert "default" not in profile.columns
+    assert set(profile.columns) == {"late", "co", "income", "race", "age", "flag"}
+
+
+# ---------- sentinel detection ----------
+
+
+@pytest.mark.parametrize(
+    "column, code",
+    [("late", 98), ("co", -200), ("race", "?")],
+)
+def test_detects_known_dataset_sentinels(profile, column, code):
+    assert [s.value for s in profile.columns[column].sentinels] == [code]
+
+
+def test_stats_exclude_sentinel_codes(profile):
+    co = profile.columns["co"].numeric
+    assert co.min > -200  # the -200s are left out of the stats...
+    assert co.n_outliers < 10  # ...so they don't show up as 100 "outliers"
+
+
+def test_single_extreme_value_is_an_outlier_not_a_sentinel():
+    values = pd.Series([*range(100), 10_000], dtype=float)
+    assert find_numeric_sentinels(values) == []
+
+
+def test_repeated_value_inside_the_data_is_not_a_sentinel():
+    values = pd.Series([*range(100)] * 2 + [50] * 100, dtype=float)
+    assert find_numeric_sentinels(values) == []
+
+
+def test_many_copies_of_a_code_cannot_hide_it():
+    """Even when 40% of values are -999, the fences come from the other 60%."""
+    values = pd.Series([-999.0] * 40 + list(range(60)), dtype=float)
+    assert [s.value for s in find_numeric_sentinels(values)] == [-999]
+
+
+def test_text_sentinels_ignore_case_and_spaces():
+    s = pd.Series(["NY", "unknown", " ? ", "Unknown/Invalid", "LA"])
+    assert {x.value for x in find_text_sentinels(s)} == {"unknown", " ? ", "Unknown/Invalid"}
+
+
+def test_text_inside_a_numeric_column_is_reported():
+    s = pd.Series(["1.5", "2.0", "?", "3.1", "?"], name="x")
+    p = profile_column(s, NUM)
+    assert p.n_non_numeric == 2
+    assert [(x.value, x.count) for x in p.sentinels] == [("?", 2)]
+    assert p.numeric.max == 3.1
+
+
+# ---------- issue list ----------
+
+
+def test_expected_issues_per_column(profile):
+    assert "sentinel" in issues_for(profile, "late")
+    assert "missing" in issues_for(profile, "income")
+    assert "skewed" in issues_for(profile, "income")
+    assert issues_for(profile, "flag") == {"constant"}
+    assert issues_for(profile, "age") == set()  # a clean column raises nothing
+
+
+def test_issues_are_ranked_most_severe_first(profile):
+    severities = [issue.severity for issue in profile.issues]
+    assert severities == sorted(severities, reverse=True)
+    assert profile.issues[0].severity == Severity.HIGH
+
+
+@pytest.mark.parametrize(
+    "missing_frac, severity",
+    [(0.5, Severity.HIGH), (0.1, Severity.MEDIUM), (0.01, Severity.LOW)],
+)
+def test_missing_severity_thresholds(missing_frac, severity):
+    n = 1000
+    n_missing = int(n * missing_frac)
+    s = pd.Series([np.nan] * n_missing + list(range(n - n_missing)), dtype=float, name="x")
+    df = s.to_frame()
+    profile = profile_dataset(df, infer_schema(df))
+    [issue] = [i for i in profile.issues if i.kind == "missing"]
+    assert issue.severity == severity
+
+
+def test_high_cardinality_categorical():
+    df = pd.DataFrame({"zip": [f"z{i % 80}" for i in range(800)]})
+    profile = profile_dataset(df, {"zip": infer_schema(df)["zip"]})
+    assert "high_cardinality" in issues_for(profile, "zip")
+
+
+def test_profile_does_not_modify_the_data(train):
+    before = train.copy()
+    profile_dataset(train, infer_schema(train), target="default")
+    pd.testing.assert_frame_equal(train, before)
