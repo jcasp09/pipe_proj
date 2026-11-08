@@ -1,0 +1,149 @@
+import joblib
+import numpy as np
+import pandas as pd
+import pytest
+from sklearn.exceptions import NotFittedError
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold, cross_val_score
+from sklearn.pipeline import make_pipeline
+from sklearn.utils.validation import check_is_fitted
+
+from preppipe.compiler import compile_recipe
+from preppipe.recipe import Clip, ColumnStep, Recipe
+from preppipe.schema import ColumnType
+from preppipe.split import TaskType
+
+NUM, CAT = ColumnType.NUMERIC, ColumnType.CATEGORICAL
+
+
+@pytest.fixture
+def recipe():
+    return Recipe(
+        columns={
+            "age": ColumnStep(NUM, impute="median", scale="standard"),
+            "income": ColumnStep(NUM, impute="median", clip=Clip(upper_percentile=90)),
+            "city": ColumnStep(CAT, impute="constant", fill_value="missing", encode="onehot"),
+        },
+        target="default",
+        task=TaskType.CLASSIFICATION,
+        drop={"id": "ID-like"},
+    )
+
+
+@pytest.fixture
+def train():
+    return pd.DataFrame(
+        {
+            "id": [1, 2, 3, 4, 5, 6],
+            "age": [20.0, 30.0, np.nan, 40.0, 50.0, 60.0],
+            "income": [1000.0, 2000.0, 3000.0, np.nan, 4000.0, 100000.0],
+            "city": ["NY", "LA", np.nan, "NY", "LA", "NY"],
+            "default": [0, 1, 0, 1, 0, 1],
+        }
+    )
+
+
+@pytest.fixture
+def fitted(recipe, train):
+    return compile_recipe(recipe).fit(train)
+
+
+def test_compiled_pipeline_is_unfitted(recipe):
+    with pytest.raises(NotFittedError):
+        check_is_fitted(compile_recipe(recipe))
+
+
+def test_output_columns_and_one_row_per_input_row(fitted, train):
+    out = fitted.transform(train)
+    assert isinstance(out, pd.DataFrame)
+    assert list(out.columns) == ["age", "income", "city_LA", "city_NY", "city_missing"]
+    assert len(out) == len(train)  # rule 6
+    assert not out.isna().any().any()
+
+
+def test_target_dropped_and_extra_columns_never_reach_output(fitted, train):
+    out = fitted.transform(train.assign(surprise="x"))
+    assert not {"id", "default", "surprise"} & set(out.columns)
+
+
+def test_learned_values_come_from_training_split_only(fitted):
+    """The core leakage guarantee: test rows are filled/capped with *training* statistics."""
+    test = pd.DataFrame(
+        {"age": [np.nan], "income": [np.nan], "city": ["NY"]}  # no target needed at transform
+    )
+    out = fitted.transform(test)
+    imputer = fitted.named_steps["prepare"].named_transformers_["numeric_0"].named_steps["impute"]
+    assert imputer.statistics_[0] == 40.0  # median of the training ages, not of the test row
+    # income: capped at the training 90th percentile *before* imputing, then median-filled
+    assert out.loc[0, "income"] == 3000.0
+
+
+def test_outliers_are_capped_not_dropped(fitted):
+    test = pd.DataFrame({"age": [30.0], "income": [1e9], "city": ["LA"]})
+    out = fitted.transform(test)
+    assert len(out) == 1
+    assert out.loc[0, "income"] < 100000.0
+
+
+def test_unseen_category_becomes_all_zeros(fitted):
+    out = fitted.transform(pd.DataFrame({"age": [30.0], "income": [1.0], "city": ["Paris"]}))
+    assert out.filter(like="city_").sum(axis=1).iloc[0] == 0
+
+
+def test_missing_input_column_raises(fitted):
+    with pytest.raises(ValueError, match="income"):
+        fitted.transform(pd.DataFrame({"age": [30.0], "city": ["LA"]}))
+
+
+def test_columns_with_the_same_step_share_one_block():
+    recipe = Recipe(
+        columns={
+            "a": ColumnStep(NUM, impute="median"),
+            "b": ColumnStep(NUM, impute="mean"),
+            "c": ColumnStep(NUM, impute="median"),
+        }
+    )
+    blocks = compile_recipe(recipe).named_steps["prepare"].transformers
+    assert [(name, cols) for name, _, cols in blocks] == [
+        ("numeric_0", ["a", "c"]),
+        ("numeric_1", ["b"]),
+    ]
+
+
+@pytest.mark.parametrize("scale", ["standard", "minmax", "robust", None])
+@pytest.mark.parametrize("encode", ["onehot", "ordinal", None])
+def test_every_option_compiles_and_runs(scale, encode, train):
+    recipe = Recipe(
+        columns={
+            "age": ColumnStep(NUM, impute="mean", scale=scale),
+            "city": ColumnStep(CAT, impute="most_frequent", encode=encode),
+        }
+    )
+    out = compile_recipe(recipe).fit_transform(train)
+    assert len(out) == len(train)
+
+
+def test_step_with_nothing_to_do_passes_column_through(train):
+    out = compile_recipe(Recipe(columns={"city": ColumnStep(CAT)})).fit_transform(train)
+    assert out["city"].tolist() == train["city"].tolist()
+
+
+def test_unfitted_pipeline_works_in_cross_validation(recipe, train):
+    """Rule 5: the unfitted export is cloned and refit inside each fold."""
+    big = pd.concat([train] * 5, ignore_index=True)
+    model = make_pipeline(compile_recipe(recipe), LogisticRegression(max_iter=1000))
+    scores = cross_val_score(model, big, big["default"], cv=StratifiedKFold(3))
+    assert len(scores) == 3
+
+
+def test_recipe_from_json_compiles_to_the_same_pipeline(recipe, train):
+    again = Recipe.from_json(recipe.to_json())
+    a = compile_recipe(recipe).fit_transform(train)
+    b = compile_recipe(again).fit_transform(train)
+    pd.testing.assert_frame_equal(a, b)
+
+
+def test_fitted_pipeline_survives_joblib_round_trip(fitted, train, tmp_path):
+    path = tmp_path / "fitted.joblib"
+    joblib.dump(fitted, path)
+    pd.testing.assert_frame_equal(joblib.load(path).transform(train), fitted.transform(train))

@@ -38,7 +38,7 @@ class Clip:
 
 @dataclass
 class ColumnStep:
-    """What to do with one column, applied in order: impute -> clip -> scale/encode."""
+    """What to do with one column, applied in order: clip -> impute -> scale/encode."""
 
     type: ColumnType
     impute: str | None = None
