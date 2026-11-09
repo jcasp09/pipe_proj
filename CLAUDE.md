@@ -93,6 +93,7 @@ preppipe/
     transformers.py  # custom sklearn transformers (e.g., SentinelReplacer, PercentileClipper)
     compiler.py      # recipe -> unfitted sklearn Pipeline
     export.py        # fit on train, transform splits, write/zip the export bundle
+    synthetic.py     # sample dataset with known injected problems (demo + tests)
   app/streamlit_app.py
   api/main.py
   tests/

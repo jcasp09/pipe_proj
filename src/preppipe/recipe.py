@@ -6,12 +6,16 @@ values are learned later, when the compiled pipeline is fit on the training spli
 That's why one recipe can give both an unfitted pipeline (for CV) and a fitted one.
 """
 
+import copy
 import hashlib
 import json
+import math
 from dataclasses import asdict, dataclass, field
 
+import pandas as pd
 import sklearn
 
+from preppipe.profile import DatasetProfile
 from preppipe.schema import ColumnInfo, ColumnType, suggest_exclusions
 from preppipe.split import SplitSettings, TaskType
 
@@ -21,6 +25,7 @@ NUMERIC_IMPUTE = {"mean", "median", "most_frequent", "constant"}
 CATEGORICAL_IMPUTE = {"most_frequent", "constant"}
 SCALERS = {"standard", "minmax", "robust"}
 ENCODERS = {"onehot", "ordinal"}
+CLIP_SUGGEST_FRAC = 0.02  # suggest capping when at least this share is beyond the IQR fences
 RECIPE_COLUMN_TYPES = {ColumnType.NUMERIC, ColumnType.CATEGORICAL}
 
 
@@ -219,3 +224,106 @@ def _validate_clip(clip: Clip, fail) -> None:
             fail(f"clip percentiles must be between 0 and 100, got {p}")
     if low is not None and high is not None and low >= high:
         fail(f"clip lower_percentile ({low}) must be below upper_percentile ({high})")
+
+
+# ---------- smart defaults from the profile ----------
+
+
+def refine_with_profile(recipe: Recipe, profile: DatasetProfile) -> Recipe:
+    """Adjust default strategies using what the training-split profile found.
+
+    - outliers (>=2%)   -> cap at the 1st/99th percentile on the side(s) that have them
+    - strongly skewed   -> robust scaling instead of standard
+    - many categories   -> ordinal instead of one-hot (avoids hundreds of columns)
+    - constant in train -> drop
+
+    Returns a new recipe; the input is not changed. The user can still edit everything.
+    """
+    recipe = copy.deepcopy(recipe)
+    kinds: dict[str, set[str]] = {}
+    for issue in profile.issues:
+        # A few points beyond the IQR fences are normal (~0.7% for Gaussian data, more
+        # in small samples), so only suggest capping well above that.
+        if issue.kind == "outliers" and issue.affected_frac < CLIP_SUGGEST_FRAC:
+            continue
+        kinds.setdefault(issue.column, set()).add(issue.kind)
+
+    for name in list(recipe.columns):
+        step, found = recipe.columns[name], kinds.get(name, set())
+        column = profile.columns.get(name)
+        if "constant" in found:
+            del recipe.columns[name]
+            recipe.drop[name] = "constant in the training split"
+            continue
+        stats = column.numeric if column else None
+        if step.type == ColumnType.NUMERIC and stats is not None:
+            if "outliers" in found:
+                low = 1 if stats.min < stats.lower_fence else None
+                high = 99 if stats.max > stats.upper_fence else None
+                if low is not None or high is not None:
+                    step.clip = Clip(lower_percentile=low, upper_percentile=high)
+            if "skewed" in found and step.scale is not None:
+                step.scale = "robust"
+        if step.type == ColumnType.CATEGORICAL and "high_cardinality" in found:
+            step.encode = "ordinal"
+    recipe.validate()
+    return recipe
+
+
+# ---------- editable table (one row per column), used by the UI ----------
+
+TABLE_COLUMNS = ["column", "keep", "type", "impute", "fill_value", "clip_lower", "clip_upper",
+                 "scale", "encode"]  # fmt: skip
+
+
+def steps_table(recipe: Recipe) -> pd.DataFrame:
+    """The recipe's column steps as a flat table the user can edit."""
+    rows = []
+    for name, step in recipe.columns.items():
+        clip = step.clip or Clip()
+        rows.append(
+            {
+                "column": name,
+                "keep": True,
+                "type": str(step.type),
+                "impute": step.impute,
+                "fill_value": None if step.fill_value is None else str(step.fill_value),
+                "clip_lower": clip.lower_percentile,
+                "clip_upper": clip.upper_percentile,
+                "scale": step.scale,
+                "encode": step.encode,
+            }
+        )
+    return pd.DataFrame(rows, columns=TABLE_COLUMNS)
+
+
+def apply_steps_table(recipe: Recipe, table: pd.DataFrame) -> Recipe:
+    """Build a new recipe from an edited table. Raises RecipeError if a choice is invalid."""
+    columns, drop = {}, dict(recipe.drop)
+    for row in table.to_dict("records"):
+        row = {key: (None if _is_blank(value) else value) for key, value in row.items()}
+        name = row["column"]
+        if not row["keep"]:
+            drop[name] = "dropped by user"
+            continue
+        col_type = ColumnType(row["type"])
+        low, high = row["clip_lower"], row["clip_upper"]
+        fill = row["fill_value"]
+        if fill is not None and col_type == ColumnType.NUMERIC:
+            try:
+                fill = float(fill)
+            except ValueError:
+                raise RecipeError(f"column {name!r}: fill_value must be a number") from None
+        columns[name] = ColumnStep(
+            type=col_type,
+            impute=row["impute"],
+            fill_value=fill,
+            clip=None if low is None and high is None else Clip(low, high),
+            scale=row["scale"],
+            encode=row["encode"],
+        )
+    return Recipe(columns, recipe.target, recipe.task, drop, copy.deepcopy(recipe.split))
+
+
+def _is_blank(value) -> bool:
+    return value is None or (isinstance(value, float) and math.isnan(value)) or value == ""

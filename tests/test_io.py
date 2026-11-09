@@ -1,6 +1,7 @@
+import pandas as pd
 import pytest
 
-from preppipe.io import detect_delimiter, detect_header, load_csv
+from preppipe.io import detect_delimiter, detect_header, load_csv, load_csv_bytes
 
 # ---------- detect_delimiter: small pure functions, tested directly on strings ----------
 
@@ -105,3 +106,16 @@ def test_load_csv_empty_file_raises(write_csv):
 def test_load_csv_missing_file_raises(tmp_path):
     with pytest.raises(FileNotFoundError):
         load_csv(tmp_path / "nope.csv")
+
+
+def test_load_csv_bytes_matches_load_csv(write_csv):
+    text = "a;b\n1;2,5\n3;4,5\n"
+    from_file = load_csv(write_csv(text))
+    from_bytes = load_csv_bytes(text.encode(), "upload.csv")
+    pd.testing.assert_frame_equal(from_bytes.df, from_file.df)
+    assert (from_bytes.delimiter, from_bytes.decimal) == (";", ",")
+
+
+def test_load_csv_bytes_empty_raises():
+    with pytest.raises(ValueError, match="empty.csv is empty"):
+        load_csv_bytes(b"  \n", "empty.csv")

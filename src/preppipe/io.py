@@ -5,6 +5,7 @@ Detection is a best guess: the result reports what was detected, and the caller
 """
 
 import csv
+import io
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,8 +43,26 @@ def load_csv(
     path = Path(path)
     with path.open(encoding=encoding, newline="") as f:
         sample = f.read(SAMPLE_BYTES)
+    return _load(path, sample, path.name, delimiter, has_header, decimal, encoding)
+
+
+def load_csv_bytes(
+    data: bytes,
+    name: str = "upload.csv",
+    *,
+    delimiter: str | None = None,
+    has_header: bool | None = None,
+    decimal: str | None = None,
+    encoding: str = "utf-8",
+) -> CsvLoadResult:
+    """Same as load_csv, for file contents in memory (e.g. a Streamlit upload)."""
+    sample = data[:SAMPLE_BYTES].decode(encoding, errors="ignore")
+    return _load(io.BytesIO(data), sample, name, delimiter, has_header, decimal, encoding)
+
+
+def _load(source, sample, name, delimiter, has_header, decimal, encoding) -> CsvLoadResult:
     if not sample.strip():
-        raise ValueError(f"{path.name} is empty")
+        raise ValueError(f"{name} is empty")
 
     if delimiter is None:
         delimiter = detect_delimiter(sample)
@@ -53,7 +72,7 @@ def load_csv(
         decimal = detect_decimal(sample, delimiter)
 
     df = pd.read_csv(
-        path,
+        source,
         sep=delimiter,
         header=0 if has_header else None,
         decimal=decimal,

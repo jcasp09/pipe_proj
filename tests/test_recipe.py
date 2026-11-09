@@ -4,7 +4,17 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from preppipe.recipe import Clip, ColumnStep, Recipe, RecipeError, default_recipe
+from preppipe.profile import profile_dataset
+from preppipe.recipe import (
+    Clip,
+    ColumnStep,
+    Recipe,
+    RecipeError,
+    apply_steps_table,
+    default_recipe,
+    refine_with_profile,
+    steps_table,
+)
 from preppipe.schema import ColumnType, infer_schema
 from preppipe.split import SplitSettings, TaskType
 
@@ -185,3 +195,85 @@ def test_default_recipe():
     assert set(recipe.drop) == {"Unnamed: 0", "signup"}
     assert "not handled yet" in recipe.drop["signup"]
     assert "default" not in recipe.columns and "default" not in recipe.drop
+
+
+# ---------- smart defaults from the profile ----------
+
+
+def profiled_recipe(df, target=None, task=None):
+    schema = infer_schema(df)
+    profile = profile_dataset(df, schema, target)
+    return refine_with_profile(default_recipe(schema, target, task), profile)
+
+
+def test_refine_caps_outliers_only_on_the_side_that_has_them():
+    rng = np.random.default_rng(0)
+    df = pd.DataFrame({"income": [*rng.normal(5000, 500, 200), *rng.uniform(5e4, 9e4, 10)]})
+    step = profiled_recipe(df).columns["income"]
+    assert step.clip == Clip(lower_percentile=None, upper_percentile=99)
+
+
+def test_refine_uses_robust_scaling_for_skewed_columns():
+    df = pd.DataFrame({"x": np.random.default_rng(0).lognormal(0, 1.5, 500)})
+    assert profiled_recipe(df).columns["x"].scale == "robust"
+
+
+def test_refine_uses_ordinal_for_many_categories():
+    df = pd.DataFrame({"zip": [f"z{i % 80}" for i in range(800)], "x": range(800)})
+    assert profiled_recipe(df).columns["zip"].encode == "ordinal"
+
+
+def test_refine_leaves_clean_columns_and_the_input_alone():
+    df = pd.DataFrame({"x": np.random.default_rng(0).normal(0, 1, 500)})
+    schema = infer_schema(df)
+    base = default_recipe(schema)
+    refined = refine_with_profile(base, profile_dataset(df, schema))
+    assert refined == base
+    assert refined is not base
+
+
+# ---------- editable table ----------
+
+
+def test_table_round_trip(recipe):
+    assert apply_steps_table(recipe, steps_table(recipe)) == recipe
+
+
+def test_table_edits_become_a_new_recipe(recipe):
+    table = steps_table(recipe).set_index("column")
+    table.loc["age", "scale"] = "minmax"
+    table.loc["income", "clip_lower"] = 1.0
+    table.loc["city", "keep"] = False
+    edited = apply_steps_table(recipe, table.reset_index())
+
+    assert edited.columns["age"].scale == "minmax"
+    assert edited.columns["income"].clip == Clip(1.0, 99)
+    assert "city" not in edited.columns and edited.drop["city"] == "dropped by user"
+    assert recipe.columns["age"].scale == "standard"  # the original is unchanged
+
+
+def test_table_blank_cells_mean_none(recipe):
+    """The editor returns NaN for an emptied number cell and None for an emptied selectbox."""
+    table = steps_table(recipe)
+    table.loc[table["column"] == "income", "clip_upper"] = np.nan
+    table.loc[table["column"] == "age", "scale"] = None
+    edited = apply_steps_table(recipe, table)
+    assert edited.columns["income"].clip is None
+    assert edited.columns["age"].scale is None
+
+
+@pytest.mark.parametrize(
+    "column, field, value, message",
+    [
+        ("age", "fill_value", "abc", "must be a number"),
+        ("age", "encode", "onehot", "can't be encoded"),
+        ("income", "clip_lower", 99.5, "must be below"),
+    ],
+)
+def test_invalid_table_edits_raise(recipe, column, field, value, message):
+    table = steps_table(recipe)
+    if field == "fill_value":
+        table.loc[table["column"] == column, "impute"] = "constant"
+    table.loc[table["column"] == column, field] = value
+    with pytest.raises(RecipeError, match=message):
+        apply_steps_table(recipe, table)
