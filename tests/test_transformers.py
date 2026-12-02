@@ -4,7 +4,7 @@ import pytest
 from sklearn.base import clone
 from sklearn.exceptions import NotFittedError
 
-from preppipe.transformers import MissingValueMarker, PercentileClipper
+from preppipe.transformers import DateFeatures, MissingValueMarker, PercentileClipper
 
 
 @pytest.fixture
@@ -115,3 +115,46 @@ def test_marker_works_with_sklearn_tools():
         marker.transform(pd.DataFrame({"x": [1.0]}))
     out = marker.set_output(transform="pandas").fit_transform(pd.DataFrame({"x": [1.0, 98.0]}))
     assert list(out.columns) == ["x"]
+
+
+# ---------- DateFeatures (stateless) ----------
+
+
+def test_date_parts_from_text_dates():
+    df = pd.DataFrame({"signup": ["2024-03-04 14:30", "2025-12-31", None]})
+    out = DateFeatures(["year", "month", "day", "dayofweek", "hour"]).fit_transform(df)
+    assert list(out.columns) == [
+        f"signup_{p}" for p in ["year", "month", "day", "dayofweek", "hour"]
+    ]
+    assert out.iloc[0].tolist() == [2024, 3, 4, 0, 14]  # 2024-03-04 was a Monday
+    assert out.iloc[1].tolist() == [2025, 12, 31, 2, 0]
+    assert out.iloc[2].isna().all()  # missing date -> missing parts, for the imputer
+    assert len(out) == 3  # one row per input row
+
+
+def test_date_parts_for_several_columns_keep_names_with_pandas_output():
+    df = pd.DataFrame(
+        {"a": pd.to_datetime(["2024-01-01", "2024-06-01"]), "b": ["2020-01-01", "2021-01-01"]}
+    )
+    features = DateFeatures(["year"]).set_output(transform="pandas")
+    out = features.fit_transform(df)
+    assert list(out.columns) == ["a_year", "b_year"]
+    assert list(features.get_feature_names_out()) == ["a_year", "b_year"]
+
+
+def test_text_that_is_not_a_date_raises_with_its_name():
+    with pytest.raises(ValueError, match="column 'd': 'soon' is not a date"):
+        DateFeatures().fit_transform(pd.DataFrame({"d": ["2024-01-01", "soon"]}))
+
+
+@pytest.mark.parametrize("parts", [[], ["week"]])
+def test_invalid_date_parts_raise_on_fit(parts):
+    with pytest.raises(ValueError, match="non-empty subset"):
+        DateFeatures(parts).fit(pd.DataFrame({"d": ["2024-01-01"]}))
+
+
+def test_date_features_learn_nothing():
+    new = pd.DataFrame({"d": ["2030-07-15"]})
+    a = DateFeatures().fit(pd.DataFrame({"d": ["2000-01-01"]})).transform(new)
+    b = DateFeatures().fit(pd.DataFrame({"d": ["2024-12-31"] * 10})).transform(new)
+    pd.testing.assert_frame_equal(a, b)

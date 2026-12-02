@@ -14,7 +14,7 @@ INJECTED = {
     "monthly_income": "~15% missing, strongly right-skewed",
     "late_30_59_days": "98 used as a missing code (Give Me Some Credit style)",
     "region": '"?" used as a missing code (UCI Diabetes style)',
-    "signup_date": "date column (not prepared yet, dropped by default)",
+    "signup_date": "date column: becomes year/month/weekday features, can drive a time split",
     "branch": "constant column",
     "default": "target, ~10% positive class",
 }

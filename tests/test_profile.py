@@ -183,3 +183,29 @@ def test_profile_does_not_modify_the_data(train):
     before = train.copy()
     profile_dataset(train, infer_schema(train), target="default")
     pd.testing.assert_frame_equal(train, before)
+
+
+# ---------- date columns ----------
+
+
+def test_date_column_stats():
+    s = pd.Series(["2024-01-05", "2024-03-01 08:30", None, "2023-12-31"], name="d")
+    p = profile_column(s, ColumnType.DATETIME)
+    assert p.datetime.min == pd.Timestamp("2023-12-31")
+    assert p.datetime.max == pd.Timestamp("2024-03-01 08:30")
+    assert p.datetime.has_time  # one value has a time of day
+    assert p.n_missing == 1
+
+
+def test_dates_without_times():
+    s = pd.Series(pd.date_range("2024-01-01", periods=5, freq="D"), name="d")
+    assert not profile_column(s, ColumnType.DATETIME).datetime.has_time
+
+
+def test_text_in_a_date_column_is_reported_as_a_missing_code():
+    s = pd.Series(["2024-01-01", "?", "2024-01-02", "?"], name="d")
+    p = profile_column(s, ColumnType.DATETIME)
+    assert [(x.value, x.count) for x in p.sentinels] == [("?", 2)]
+    assert "sentinel" in {
+        i.kind for i in profile_dataset(s.to_frame(), infer_schema(s.to_frame())).issues
+    }

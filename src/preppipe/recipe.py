@@ -18,6 +18,7 @@ import sklearn
 from preppipe.profile import DatasetProfile
 from preppipe.schema import ColumnInfo, ColumnType, suggest_exclusions
 from preppipe.split import SplitSettings, TaskType
+from preppipe.transformers import DATE_PARTS
 
 FORMAT_VERSION = 3  # bump when the JSON layout changes
 # Older formats are still valid: each version only added optional keys.
@@ -29,7 +30,8 @@ CATEGORICAL_IMPUTE = {"most_frequent", "constant"}
 SCALERS = {"standard", "minmax", "robust"}
 ENCODERS = {"onehot", "ordinal"}
 CLIP_SUGGEST_FRAC = 0.02  # suggest capping when at least this share is beyond the IQR fences
-RECIPE_COLUMN_TYPES = {ColumnType.NUMERIC, ColumnType.CATEGORICAL}
+RECIPE_COLUMN_TYPES = {ColumnType.NUMERIC, ColumnType.CATEGORICAL, ColumnType.DATETIME}
+DEFAULT_DATE_PARTS = ["year", "month", "dayofweek"]
 
 
 class RecipeError(ValueError):
@@ -56,7 +58,10 @@ class ValidRange:
 @dataclass
 class ColumnStep:
     """What to do with one column, applied in order:
-    mark missing (codes, out-of-range) -> clip -> impute -> scale/encode."""
+    mark missing (codes, out-of-range) -> date parts -> clip -> impute -> scale/encode.
+
+    Datetime columns become numeric date parts first, then are imputed/scaled like numbers.
+    """
 
     type: ColumnType
     impute: str | None = None
@@ -66,6 +71,7 @@ class ColumnStep:
     encode: str | None = None  # categorical only
     missing_codes: list[float | int | str] | None = None  # e.g. [98] or ["?"] -> missing
     valid_range: ValidRange | None = None  # numeric only
+    date_parts: list[str] | None = None  # datetime only (required), e.g. ["year", "month"]
 
     def validate(self, name: str) -> None:
         def fail(msg: str):
@@ -74,7 +80,8 @@ class ColumnStep:
         if self.type not in RECIPE_COLUMN_TYPES:
             fail(f"type {self.type!r} can't be prepared yet; drop the column instead")
 
-        allowed_impute = NUMERIC_IMPUTE if self.type == ColumnType.NUMERIC else CATEGORICAL_IMPUTE
+        is_number = self.type in (ColumnType.NUMERIC, ColumnType.DATETIME)  # dates -> numbers
+        allowed_impute = NUMERIC_IMPUTE if is_number else CATEGORICAL_IMPUTE
         if self.impute is not None and self.impute not in allowed_impute:
             fail(f"impute must be one of {sorted(allowed_impute)}, got {self.impute!r}")
         if self.impute == "constant" and self.fill_value is None:
@@ -84,6 +91,18 @@ class ColumnStep:
 
         if self.missing_codes is not None:
             _validate_codes(self.missing_codes, fail)
+
+        if self.type == ColumnType.DATETIME:
+            parts = self.date_parts
+            if not parts or not set(parts) <= set(DATE_PARTS) or len(set(parts)) != len(parts):
+                fail(f"date_parts must list some of {list(DATE_PARTS)} once each, got {parts}")
+            if self.clip is not None or self.encode is not None or self.valid_range is not None:
+                fail("datetime columns take date_parts, impute and scale only")
+            if self.scale is not None and self.scale not in SCALERS:
+                fail(f"scale must be one of {sorted(SCALERS)}, got {self.scale!r}")
+            return
+        if self.date_parts is not None:
+            fail("date_parts is only for datetime columns")
 
         if self.type == ColumnType.NUMERIC:
             if self.valid_range is not None:
@@ -197,6 +216,13 @@ def default_recipe(
             columns[name] = ColumnStep(
                 ColumnType.CATEGORICAL, impute="most_frequent", encode="onehot"
             )
+        elif info.type == ColumnType.DATETIME:
+            columns[name] = ColumnStep(
+                ColumnType.DATETIME,
+                date_parts=list(DEFAULT_DATE_PARTS),
+                impute="median",
+                scale="standard",
+            )
         else:
             drop[name] = f"{info.type} columns are not handled yet"
     return Recipe(columns, target=target, task=task, drop=drop, split=split or SplitSettings())
@@ -208,7 +234,7 @@ RECIPE_KEYS = {"format_version", "recipe_id", "sklearn_version", "target", "task
                "drop", "columns"}  # fmt: skip
 SPLIT_KEYS = {"test_size", "seed", "stratify", "time_column"}
 STEP_KEYS = {"type", "impute", "fill_value", "clip", "scale", "encode", "missing_codes",
-             "valid_range"}  # fmt: skip
+             "valid_range", "date_parts"}  # fmt: skip
 CLIP_KEYS = {"lower_percentile", "upper_percentile"}
 RANGE_KEYS = {"min", "max"}
 
@@ -287,6 +313,7 @@ def refine_with_profile(recipe: Recipe, profile: DatasetProfile) -> Recipe:
     """Adjust default strategies using what the training-split profile found.
 
     - missing codes     -> mark them missing (-999, 98, "?", an impossible 0, ...)
+    - dates with times  -> add the hour to the date parts
     - outliers (>=2%)   -> cap at the 1st/99th percentile on the side(s) that have them
     - strongly skewed   -> robust scaling instead of standard
     - many categories   -> ordinal instead of one-hot (avoids hundreds of columns)
@@ -314,6 +341,10 @@ def refine_with_profile(recipe: Recipe, profile: DatasetProfile) -> Recipe:
             codes = [s.value.strip() if isinstance(s.value, str) else s.value
                      for s in column.sentinels]  # fmt: skip
             step.missing_codes = list(dict.fromkeys(codes))  # " ? " and "?" -> one code
+        dates = column.datetime if column else None
+        if step.date_parts is not None and dates is not None and dates.has_time:
+            if "hour" not in step.date_parts:
+                step.date_parts.append("hour")
         stats = column.numeric if column else None
         if step.type == ColumnType.NUMERIC and stats is not None:
             if "outliers" in found:
@@ -331,8 +362,8 @@ def refine_with_profile(recipe: Recipe, profile: DatasetProfile) -> Recipe:
 
 # ---------- editable table (one row per column), used by the UI ----------
 
-TABLE_COLUMNS = ["column", "keep", "type", "impute", "fill_value", "clip_lower", "clip_upper",
-                 "scale", "encode"]  # fmt: skip
+TABLE_COLUMNS = ["column", "keep", "type", "date_parts", "impute", "fill_value", "clip_lower",
+                 "clip_upper", "scale", "encode"]  # fmt: skip
 
 
 def steps_table(recipe: Recipe) -> pd.DataFrame:
@@ -345,6 +376,7 @@ def steps_table(recipe: Recipe) -> pd.DataFrame:
                 "column": name,
                 "keep": True,
                 "type": str(step.type),
+                "date_parts": ", ".join(step.date_parts) if step.date_parts else None,
                 "impute": step.impute,
                 "fill_value": None if step.fill_value is None else str(step.fill_value),
                 "clip_lower": clip.lower_percentile,
@@ -374,8 +406,12 @@ def apply_steps_table(recipe: Recipe, table: pd.DataFrame) -> Recipe:
             except ValueError:
                 raise RecipeError(f"column {name!r}: fill_value must be a number") from None
         before = recipe.columns[name]
+        parts = row["date_parts"]
+        if col_type == ColumnType.DATETIME:
+            parts = [p.strip() for p in str(parts or "").split(",") if p.strip()]
         columns[name] = ColumnStep(
             type=col_type,
+            date_parts=parts,
             impute=row["impute"],
             fill_value=fill,
             clip=None if low is None and high is None else Clip(low, high),

@@ -228,3 +228,33 @@ def test_sample_dataset_problems_are_gone_after_the_fitted_pipeline():
     assert out["late_30_59_days"].max() < 98  # no 98 code
     assert "region_?" not in out.columns  # "?" is not its own category
     assert out.notna().all().all()  # every marked value was imputed
+
+
+# ---------- datetime columns ----------
+
+
+def test_date_column_becomes_imputed_numeric_parts():
+    train = pd.DataFrame({"signup": ["2024-03-04", None, "2024-03-06", "?"]})
+    step = ColumnStep(
+        ColumnType.DATETIME, date_parts=["year", "dayofweek"], impute="median", missing_codes=["?"]
+    )
+    pipeline = compile_recipe(Recipe({"signup": step})).fit(train)
+    out = pipeline.transform(train)
+    assert list(out.columns) == ["signup_year", "signup_dayofweek"]
+    assert out["signup_year"].tolist() == [2024] * 4
+    assert out["signup_dayofweek"].tolist() == [0, 1, 2, 1]  # Mon, median, Wed, median
+    column_steps = pipeline.named_steps["prepare"].named_transformers_["datetime_0"]
+    assert [name for name, _ in column_steps.steps] == ["mark_missing", "date_parts", "impute"]
+
+
+def test_sample_date_column_is_prepared_end_to_end():
+    df = make_synthetic()
+    schema = infer_schema(df)
+    recipe = refine_with_profile(
+        default_recipe(schema, "default", TaskType.CLASSIFICATION),
+        profile_dataset(df, schema, "default"),
+    )
+    out = compile_recipe(recipe).fit_transform(df)
+    assert {"signup_date_year", "signup_date_month", "signup_date_dayofweek"} <= set(out.columns)
+    assert "signup_date_hour" not in out.columns  # the sample's dates have no times
+    assert out.notna().all().all()

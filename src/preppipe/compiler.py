@@ -27,7 +27,7 @@ from sklearn.preprocessing import (
 
 from preppipe.recipe import ColumnStep, Recipe, _step_to_dict
 from preppipe.schema import ColumnType
-from preppipe.transformers import MissingValueMarker, PercentileClipper
+from preppipe.transformers import DateFeatures, MissingValueMarker, PercentileClipper
 
 SCALER_CLASSES = {"standard": StandardScaler, "minmax": MinMaxScaler, "robust": RobustScaler}
 
@@ -50,7 +50,8 @@ def compile_recipe(recipe: Recipe) -> Pipeline:
 
 
 def build_column_pipeline(step: ColumnStep) -> Pipeline | str:
-    """The steps for one column, in order: mark missing -> clip -> impute -> scale/encode.
+    """The steps for one column, in order:
+    mark missing -> date parts -> clip -> impute -> scale/encode.
 
     Missing codes are marked first, so no later step learns from them (a pile of 98s
     would otherwise shift the caps and the mean). Clipping runs before imputation so
@@ -67,6 +68,8 @@ def build_column_pipeline(step: ColumnStep) -> Pipeline | str:
             numeric=step.type == ColumnType.NUMERIC,
         )
         steps.append(("mark_missing", marker))
+    if step.date_parts is not None:
+        steps.append(("date_parts", DateFeatures(tuple(step.date_parts))))
     if step.clip is not None:
         steps.append(
             ("clip", PercentileClipper(step.clip.lower_percentile, step.clip.upper_percentile))

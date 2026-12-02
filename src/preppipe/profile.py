@@ -12,7 +12,7 @@ from enum import IntEnum
 
 import pandas as pd
 
-from preppipe.schema import ColumnInfo, ColumnType
+from preppipe.schema import ColumnInfo, ColumnType, parse_dates
 
 PERCENTILES = (1, 5, 25, 50, 75, 95, 99)
 IQR_FENCE = 1.5  # Tukey: outliers lie beyond Q1 - 1.5*IQR or Q3 + 1.5*IQR
@@ -83,6 +83,13 @@ class CategoricalStats:
 
 
 @dataclass
+class DatetimeStats:
+    min: pd.Timestamp
+    max: pd.Timestamp
+    has_time: bool  # any value with a time of day other than midnight
+
+
+@dataclass
 class ColumnProfile:
     name: str
     type: ColumnType
@@ -91,8 +98,9 @@ class ColumnProfile:
     n_unique: int
     numeric: NumericStats | None = None
     categorical: CategoricalStats | None = None
+    datetime: DatetimeStats | None = None
     sentinels: list[Sentinel] = field(default_factory=list)
-    n_non_numeric: int = 0  # numeric columns stored as text: values that aren't numbers
+    n_non_numeric: int = 0  # numeric/date columns stored as text: values that don't parse
 
     @property
     def missing_frac(self) -> float:
@@ -106,10 +114,13 @@ class DatasetProfile:
     issues: list[Issue]  # ranked: most severe first
 
 
+PROFILED_TYPES = (ColumnType.NUMERIC, ColumnType.CATEGORICAL, ColumnType.DATETIME)
+
+
 def profile_dataset(
     train: pd.DataFrame, schema: dict[str, ColumnInfo], target: str | None = None
 ) -> DatasetProfile:
-    """Profile the numeric and categorical columns of the training split.
+    """Profile the numeric, categorical and date columns of the training split.
 
     `schema` decides which columns to profile and how, so pass it with excluded
     columns already removed. The target is skipped (it's analyzed in split.py).
@@ -117,7 +128,7 @@ def profile_dataset(
     columns = {
         name: profile_column(train[name], info.type)
         for name, info in schema.items()
-        if name != target and info.type in (ColumnType.NUMERIC, ColumnType.CATEGORICAL)
+        if name != target and info.type in PROFILED_TYPES
     }
     issues = [issue for profile in columns.values() for issue in find_issues(profile)]
     issues.sort(key=lambda i: (i.severity, i.affected_frac), reverse=True)
@@ -149,6 +160,17 @@ def profile_column(s: pd.Series, col_type: ColumnType) -> ColumnProfile:
         values = values[~values.isin(codes)]
         if len(values):
             profile.numeric = numeric_stats(values)
+    elif col_type == ColumnType.DATETIME:
+        dates = parse_dates(present)
+        bad = present[dates.isna()].astype(str).value_counts()
+        profile.n_non_numeric = int(bad.sum())
+        profile.sentinels = [
+            Sentinel(value, int(count), "text in a date column") for value, count in bad.items()
+        ]
+        dates = dates.dropna()
+        if len(dates):
+            has_time = bool((dates != dates.dt.normalize()).any())
+            profile.datetime = DatetimeStats(dates.min(), dates.max(), has_time)
     else:
         text = present.astype(str)
         profile.sentinels = find_text_sentinels(text)

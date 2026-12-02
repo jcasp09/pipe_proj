@@ -166,7 +166,17 @@ def test_recipe_id_is_stable_and_tracks_changes(recipe):
             ColumnStep(NUM, clip=Clip(upper_percentile=100)), "between 0 and 100", id="clip-100"
         ),  # fmt: skip
         pytest.param(ColumnStep(NUM, clip=Clip(99, 1)), "must be below", id="clip-reversed"),
-        pytest.param(ColumnStep(ColumnType.DATETIME), "drop the column", id="datetime"),
+        pytest.param(ColumnStep(ColumnType.TEXT), "drop the column", id="text"),
+        pytest.param(ColumnStep(ColumnType.DATETIME), "date_parts must", id="no-date-parts"),
+        pytest.param(
+            ColumnStep(ColumnType.DATETIME, date_parts=["week"]), "date_parts must", id="bad-part"
+        ),  # fmt: skip
+        pytest.param(
+            ColumnStep(ColumnType.DATETIME, date_parts=["year"], encode="onehot"),
+            "date_parts, impute and scale only",
+            id="encode-date",
+        ),
+        pytest.param(ColumnStep(NUM, date_parts=["year"]), "only for datetime", id="parts-num"),
         pytest.param(ColumnStep(NUM, missing_codes=[]), "non-empty list", id="no-codes"),
         pytest.param(ColumnStep(NUM, missing_codes=[True]), "numbers or text", id="bool-code"),
         pytest.param(ColumnStep(NUM, missing_codes=[float("nan")]), "already missing", id="nan"),
@@ -234,9 +244,14 @@ def test_default_recipe():
         "age": ColumnStep(NUM, impute="median", scale="standard"),
         "income": ColumnStep(NUM, impute="median", scale="standard"),
         "city": ColumnStep(CAT, impute="most_frequent", encode="onehot"),
+        "signup": ColumnStep(
+            ColumnType.DATETIME,
+            date_parts=["year", "month", "dayofweek"],
+            impute="median",
+            scale="standard",
+        ),
     }
-    assert set(recipe.drop) == {"Unnamed: 0", "signup"}
-    assert "not handled yet" in recipe.drop["signup"]
+    assert set(recipe.drop) == {"Unnamed: 0"}
     assert "default" not in recipe.columns and "default" not in recipe.drop
 
 
@@ -397,3 +412,26 @@ def test_time_split_setting_round_trips(recipe):
     recipe.split = SplitSettings(time_column="signup")
     again = Recipe.from_json(recipe.to_json())
     assert again.split.time_column == "signup"
+
+
+# ---------- datetime columns ----------
+
+
+def test_refine_adds_hour_when_dates_have_times():
+    df = pd.DataFrame({"t": pd.date_range("2024-01-01", periods=50, freq="7h"), "x": range(50)})
+    assert profiled_recipe(df).columns["t"].date_parts == ["year", "month", "dayofweek", "hour"]
+
+    df["t"] = df["t"].dt.normalize()  # midnight only: hour would always be 0
+    assert profiled_recipe(df).columns["t"].date_parts == ["year", "month", "dayofweek"]
+
+
+def test_date_parts_round_trip_through_json_and_table(recipe):
+    recipe.columns["signup"] = ColumnStep(
+        ColumnType.DATETIME, date_parts=["year", "hour"], impute="median"
+    )
+    assert Recipe.from_json(recipe.to_json()) == recipe
+    assert apply_steps_table(recipe, steps_table(recipe)) == recipe
+
+    table = steps_table(recipe)
+    table.loc[table["column"] == "signup", "date_parts"] = "month , dayofweek"
+    assert apply_steps_table(recipe, table).columns["signup"].date_parts == ["month", "dayofweek"]

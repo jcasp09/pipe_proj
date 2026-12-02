@@ -1,4 +1,4 @@
-"""Custom scikit-learn transformers (MissingValueMarker, PercentileClipper).
+"""Custom scikit-learn transformers (MissingValueMarker, DateFeatures, PercentileClipper).
 
 These follow the scikit-learn estimator rules so they work inside Pipeline,
 ColumnTransformer, clone() and cross-validation:
@@ -13,6 +13,11 @@ import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, OneToOneFeatureMixin, TransformerMixin
 from sklearn.utils.validation import check_is_fitted, validate_data
+
+from preppipe.schema import parse_dates
+
+DATE_PARTS = ("year", "month", "day", "dayofweek", "hour")
+_PANDAS_NAME = {"dayofweek": "day_of_week"}  # pandas deprecated .dt.dayofweek
 
 
 class MissingValueMarker(OneToOneFeatureMixin, TransformerMixin, BaseEstimator):
@@ -72,6 +77,64 @@ class MissingValueMarker(OneToOneFeatureMixin, TransformerMixin, BaseEstimator):
         if self.valid_max is not None:
             s = s.mask(s > self.valid_max)
         return s
+
+
+class DateFeatures(TransformerMixin, BaseEstimator):
+    """Turn each date column into numeric calendar parts: signup -> signup_year, signup_month...
+
+    Stateless like MissingValueMarker: a date's year or month doesn't depend on any
+    other row, so fit() learns nothing. Missing dates give missing parts, which the
+    imputer after this step fills. Text that isn't a date raises an error naming it.
+
+    Parameters
+    ----------
+    parts : sequence of str
+        Any of DATE_PARTS. dayofweek is 0 = Monday ... 6 = Sunday.
+    """
+
+    def __init__(self, parts=("year", "month", "dayofweek")):
+        self.parts = parts
+
+    def fit(self, X, y=None):
+        unknown = set(self.parts) - set(DATE_PARTS)
+        if not self.parts or unknown:
+            raise ValueError(f"parts must be a non-empty subset of {DATE_PARTS}, got {self.parts}")
+        validate_data(self, X, skip_check_array=True)
+        return self
+
+    def transform(self, X):
+        check_is_fitted(self)
+        validate_data(self, X, skip_check_array=True, reset=False)
+        X = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X, columns=self.feature_names_in_)
+        out = {}
+        for name in X.columns:
+            dates = _to_dates(X[name])
+            for part in self.parts:
+                out[f"{name}_{part}"] = getattr(dates.dt, _PANDAS_NAME.get(part, part)).astype(
+                    float
+                )
+        return pd.DataFrame(out, index=X.index)
+
+    def get_feature_names_out(self, input_features=None):
+        check_is_fitted(self)
+        if input_features is not None:
+            names = input_features
+        elif hasattr(self, "feature_names_in_"):
+            names = self.feature_names_in_
+        else:  # fitted on a plain array: sklearn's default names
+            names = [f"x{i}" for i in range(self.n_features_in_)]
+        return np.array([f"{name}_{part}" for name in names for part in self.parts], dtype=object)
+
+
+def _to_dates(s: pd.Series) -> pd.Series:
+    dates = parse_dates(s)
+    bad = s[s.notna() & dates.isna()]
+    if len(bad):
+        raise ValueError(
+            f"column {s.name!r}: {bad.iloc[0]!r} is not a date. If it means missing, "
+            "add it to the column's missing codes."
+        )
+    return dates
 
 
 def _to_float(s: pd.Series) -> pd.Series:

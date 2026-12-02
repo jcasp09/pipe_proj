@@ -280,8 +280,8 @@ def profile_stage(split, schema, target) -> DatasetProfile:
             for i in profile.issues
         ]
     )
-    tab_issues, tab_numeric, tab_categorical, tab_plot = st.tabs(
-        ["Issues", "Numeric columns", "Categorical columns", "Distribution"]
+    tab_issues, tab_numeric, tab_categorical, tab_dates, tab_plot = st.tabs(
+        ["Issues", "Numeric columns", "Categorical columns", "Date columns", "Distribution"]
     )
     with tab_issues:
         if issues.empty:
@@ -295,6 +295,8 @@ def profile_stage(split, schema, target) -> DatasetProfile:
         st.dataframe(numeric_table(profile), width="stretch")
     with tab_categorical:
         st.dataframe(categorical_table(profile), width="stretch")
+    with tab_dates:
+        st.dataframe(datetime_table(profile), width="stretch")
     with tab_plot:
         column = st.selectbox("Column", list(profile.columns), key="plot_column")
         if column:
@@ -323,6 +325,21 @@ def numeric_table(profile: DatasetProfile) -> pd.DataFrame:
             }  # fmt: skip
         )
     return pd.DataFrame(rows).set_index("column").round(3) if rows else pd.DataFrame()
+
+
+def datetime_table(profile: DatasetProfile) -> pd.DataFrame:
+    rows = [
+        {
+            "column": p.name,
+            "missing %": round(100 * p.missing_frac, 1),
+            "from": p.datetime.min,
+            "to": p.datetime.max,
+            "has time of day": p.datetime.has_time,
+        }
+        for p in profile.columns.values()
+        if p.datetime is not None
+    ]
+    return pd.DataFrame(rows).set_index("column") if rows else pd.DataFrame()
 
 
 def categorical_table(profile: DatasetProfile) -> pd.DataFrame:
@@ -488,6 +505,11 @@ def recipe_stage(base):
         steps_table(base),
         column_config={
             "keep": st.column_config.CheckboxColumn(),
+            "date_parts": st.column_config.TextColumn(
+                "date parts",
+                help="Datetime columns only. Comma-separated, any of: "
+                "year, month, day, dayofweek (0 = Monday), hour",
+            ),
             "impute": st.column_config.SelectboxColumn(
                 options=["mean", "median", "most_frequent", "constant"]
             ),
