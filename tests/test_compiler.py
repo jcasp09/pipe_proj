@@ -8,7 +8,7 @@ from sklearn.model_selection import StratifiedKFold, cross_val_score
 from sklearn.pipeline import make_pipeline
 from sklearn.utils.validation import check_is_fitted
 
-from preppipe.compiler import compile_recipe, count_marked_missing
+from preppipe.compiler import apply_stateless_fixes, compile_recipe, count_marked_missing
 from preppipe.profile import profile_dataset
 from preppipe.recipe import (
     Clip,
@@ -178,6 +178,22 @@ def test_out_of_range_values_become_missing_then_imputed():
     step = ColumnStep(NUM, impute="median", valid_range=ValidRange(1, 120))
     out = compile_recipe(Recipe({"age": step})).fit_transform(train)
     assert out["age"].tolist() == [30, 20, 30, 40, 30]  # median of 20, 30, 40
+
+
+def test_apply_stateless_fixes_marks_codes_and_leaves_the_rest():
+    df = pd.DataFrame({"late": [1, 98, 2], "city": ["?", "NY", "LA"], "x": [5, 6, 7]})
+    recipe = Recipe(
+        {
+            "late": ColumnStep(NUM, impute="median", missing_codes=[98]),
+            "city": ColumnStep(CAT, missing_codes=["?"]),
+            "x": ColumnStep(NUM, scale="standard"),  # no fix: must come back untouched
+        }
+    )
+    fixed = apply_stateless_fixes(recipe, df)
+    assert fixed["late"].isna().tolist() == [False, True, False]
+    assert fixed["city"].isna().tolist() == [True, False, False]
+    assert fixed["x"].tolist() == [5, 6, 7]  # not scaled: only the stateless step runs
+    assert df["late"].tolist() == [1, 98, 2]  # input unchanged
 
 
 def test_count_marked_missing():

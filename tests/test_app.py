@@ -41,7 +41,7 @@ def test_starts_with_only_the_load_stage(app):
 
 def test_full_flow_on_the_sample_dataset(app):
     at = split_sample(app)
-    assert headers(at)[-1] == "9. Pipeline and export"
+    assert headers(at)[-1] == "10. Pipeline and export"
     assert "locked away" in at.success[1].value  # the split summary
     assert len(at.get("download_button")) == 1
 
@@ -72,7 +72,7 @@ def test_regression_target_disables_stratify(app):
 
 def test_no_target_still_exports(app):
     at = split_sample(app, target="(no target)")
-    assert headers(at)[-1] == "9. Pipeline and export"
+    assert headers(at)[-1] == "10. Pipeline and export"
 
 
 def test_csv_upload_with_semicolons_and_decimal_commas(app):
@@ -91,3 +91,15 @@ def test_stateless_fixes_stage_previews_what_becomes_missing(app):
     preview = next(i.value for i in at.info if "become missing" in i.value)
     for column in ("age", "late_30_59_days", "region"):
         assert f"`{column}`" in preview
+
+
+def test_correlation_stage_shows_target_and_matrix_tabs(app):
+    at = split_sample(app)
+    assert "8. Correlation (training split)" in headers(at)
+    assert [t.label for t in at.tabs][-2:] == ["With target", "Between features"]
+
+
+def test_correlation_without_target_shows_only_the_matrix(app):
+    at = split_sample(app, target="(no target)")
+    assert [t.label for t in at.tabs][-1] == "Between features"
+    assert "With target" not in [t.label for t in at.tabs]

@@ -10,11 +10,13 @@ a setting changes, the key no longer matches and the stale result is ignored.
 That's what keeps e.g. the profile from silently describing an old split.
 """
 
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from preppipe.compiler import count_marked_missing
+from preppipe.compiler import apply_stateless_fixes, count_marked_missing
+from preppipe.correlation import CorrelationReport, correlation_report
 from preppipe.export import build_exports, zip_exports
 from preppipe.io import CANDIDATE_DELIMITERS, load_csv_bytes
 from preppipe.profile import DatasetProfile, profile_dataset
@@ -54,6 +56,7 @@ def main():
     base = fixes_stage(split, schema, profile)
     if base is None:
         return
+    correlation_stage(split, base)
     recipe = recipe_stage(base)
     if recipe is not None:
         export_stage(split, recipe)
@@ -367,8 +370,95 @@ def fixes_stage(split, schema, profile):
     return fixed
 
 
+# Sequential blue ramp (light -> dark) for 0-1 strengths; the light end means "unrelated".
+STRENGTH_SCALE = ["#cce3fd", "#84b9f3", "#338ced", "#1b64be", "#0e3d7e"]
+BAR_COLOR = "#257de0"
+
+
+def correlation_stage(split, base):
+    st.header("8. Correlation (training split)")
+    st.caption(
+        "Strength from 0 (unrelated) to 1 (one decides the other), computed after the "
+        "stateless fixes. Measures: Spearman for two numeric columns, correlation ratio for "
+        "numeric vs categorical, Cramér's V for two categoricals."
+    )
+    types = {name: step.type for name, step in base.columns.items()}
+    report: CorrelationReport = cached(
+        ("correlation", state.split_number, base.recipe_id),
+        lambda: correlation_report(
+            apply_stateless_fixes(base, split.train), types, split.target, split.task
+        ),
+    )
+    if len(split.train) > report.n_rows_used:
+        st.caption(f"Estimated on a random sample of {report.n_rows_used:,} training rows.")
+
+    for issue in report.issues:
+        text = f"**{issue.kind}** · `{issue.column}`: {issue.message}"
+        (st.error if issue.kind == "leakage" else st.warning)(text)
+    if report.issues:
+        st.caption("To drop a column, untick *keep* for it in the recipe below.")
+
+    tab_names = ["With target", "Between features"] if report.target else ["Between features"]
+    tabs = st.tabs(tab_names)
+    if report.target:
+        with tabs[0]:
+            target_chart(report, split.target)
+    with tabs[-1]:
+        matrix_chart(report)
+
+
+def target_chart(report: CorrelationReport, target: str):
+    rows = pd.DataFrame(
+        [
+            {
+                "feature": t.column,
+                "strength": t.strength,
+                "measure": str(t.measure),
+                "direction": "" if t.direction is None else ("+" if t.direction > 0 else "-"),
+            }
+            for t in report.target
+        ]
+    )
+    fig = px.bar(
+        rows.iloc[::-1],  # plotly draws the first bar at the bottom; strongest goes on top
+        x="strength",
+        y="feature",
+        orientation="h",
+        hover_data={"measure": True, "direction": True, "strength": ":.3f"},
+        height=90 + 36 * len(rows),  # a fixed height per bar, so few bars aren't squashed
+    )
+    fig.update_traces(marker_color=BAR_COLOR)
+    fig.update_xaxes(range=[0, 1], title=f"strength of association with {target!r} (0-1)")
+    fig.update_yaxes(title=None, automargin=True)  # room for long column names
+    fig.update_layout(margin={"t": 10, "l": 10})
+    st.plotly_chart(fig, width="stretch")
+    with st.expander("Table"):
+        st.dataframe(rows.round(3), hide_index=True, width="stretch")
+
+
+def matrix_chart(report: CorrelationReport):
+    if len(report.matrix) < 2:
+        st.info("Need at least two feature columns.")
+        return
+    # The diagonal (each column with itself) is always 1 and says nothing; blank it so
+    # the color scale is spent on the pairs that matter.
+    matrix = report.matrix.mask(np.eye(len(report.matrix), dtype=bool))
+    fig = px.imshow(
+        matrix,
+        zmin=0,
+        zmax=1,
+        color_continuous_scale=STRENGTH_SCALE,
+        text_auto=".2f" if len(report.matrix) <= 15 else False,  # labels only when readable
+        aspect="auto",
+        height=max(300, 32 * len(report.matrix) + 120),
+    )
+    fig.update_layout(coloraxis_colorbar_title="strength", margin={"t": 10, "l": 10})
+    fig.update_yaxes(automargin=True)
+    st.plotly_chart(fig, width="stretch")
+
+
 def recipe_stage(base):
-    st.header("8. Cleaning recipe")
+    st.header("9. Cleaning recipe")
     st.caption(
         "Defaults come from the profile. Each row says *how* to prepare a column; the values "
         "(medians, caps, categories) are learned from the training split when the pipeline is fit."
@@ -408,7 +498,7 @@ def recipe_stage(base):
 
 
 def export_stage(split, recipe):
-    st.header("9. Pipeline and export")
+    st.header("10. Pipeline and export")
     exports = cached(
         ("exports", state.split_number, recipe.recipe_id),
         lambda: build_exports(recipe, split.train, split.test),

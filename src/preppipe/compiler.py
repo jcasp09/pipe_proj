@@ -90,20 +90,29 @@ def build_column_pipeline(step: ColumnStep) -> Pipeline | str:
     return Pipeline(steps) if steps else "passthrough"
 
 
-def count_marked_missing(recipe: Recipe, df: pd.DataFrame) -> dict[str, int]:
-    """How many values per column the stateless fixes turn into missing (for previews).
+def apply_stateless_fixes(recipe: Recipe, df: pd.DataFrame) -> pd.DataFrame:
+    """A copy of df with only the recipe's stateless fixes applied (codes -> missing).
 
-    The marker learns nothing, so running it on the training split leaks nothing.
+    Used for analysis (correlation, previews) so it sees the data the way the
+    pipeline will. The marker learns nothing, so running it on the training split
+    leaks nothing. Columns without fixes are returned unchanged.
     """
-    counts = {}
+    df = df.copy()
     for name, step in recipe.columns.items():
         column_pipeline = build_column_pipeline(step)
-        if column_pipeline == "passthrough" or column_pipeline.steps[0][0] != "mark_missing":
-            continue
-        before = int(df[name].isna().sum())
-        after = int(column_pipeline.steps[0][1].fit_transform(df[[name]])[name].isna().sum())
-        counts[name] = after - before
-    return counts
+        if column_pipeline != "passthrough" and column_pipeline.steps[0][0] == "mark_missing":
+            df[name] = column_pipeline.steps[0][1].fit_transform(df[[name]])[name]
+    return df
+
+
+def count_marked_missing(recipe: Recipe, df: pd.DataFrame) -> dict[str, int]:
+    """How many values per column the stateless fixes turn into missing (for previews)."""
+    fixed = apply_stateless_fixes(recipe, df)
+    return {
+        name: int(fixed[name].isna().sum() - df[name].isna().sum())
+        for name, step in recipe.columns.items()
+        if step.missing_codes is not None or step.valid_range is not None
+    }
 
 
 def _group_columns(recipe: Recipe) -> dict[str, list[str]]:
