@@ -19,7 +19,8 @@ from preppipe.profile import DatasetProfile
 from preppipe.schema import ColumnInfo, ColumnType, suggest_exclusions
 from preppipe.split import SplitSettings, TaskType
 
-FORMAT_VERSION = 1  # bump when the JSON layout changes
+FORMAT_VERSION = 2  # bump when the JSON layout changes
+READABLE_FORMATS = {1, 2}  # v2 added missing_codes / valid_range; v1 files are still valid
 
 NUMERIC_IMPUTE = {"mean", "median", "most_frequent", "constant"}
 CATEGORICAL_IMPUTE = {"most_frequent", "constant"}
@@ -42,8 +43,18 @@ class Clip:
 
 
 @dataclass
+class ValidRange:
+    """Inclusive bounds for a numeric column. Values outside are impossible and become
+    missing (e.g. age 0). These are fixed rules from the user, not learned values."""
+
+    min: float | None = None
+    max: float | None = None
+
+
+@dataclass
 class ColumnStep:
-    """What to do with one column, applied in order: clip -> impute -> scale/encode."""
+    """What to do with one column, applied in order:
+    mark missing (codes, out-of-range) -> clip -> impute -> scale/encode."""
 
     type: ColumnType
     impute: str | None = None
@@ -51,6 +62,8 @@ class ColumnStep:
     clip: Clip | None = None  # numeric only
     scale: str | None = None  # numeric only
     encode: str | None = None  # categorical only
+    missing_codes: list[float | int | str] | None = None  # e.g. [98] or ["?"] -> missing
+    valid_range: ValidRange | None = None  # numeric only
 
     def validate(self, name: str) -> None:
         def fail(msg: str):
@@ -67,7 +80,12 @@ class ColumnStep:
         if self.fill_value is not None and self.impute != "constant":
             fail("fill_value is only used with impute='constant'")
 
+        if self.missing_codes is not None:
+            _validate_codes(self.missing_codes, fail)
+
         if self.type == ColumnType.NUMERIC:
+            if self.valid_range is not None:
+                _validate_range(self.valid_range, fail)
             if self.encode is not None:
                 fail("numeric columns can't be encoded")
             if self.scale is not None and self.scale not in SCALERS:
@@ -77,6 +95,8 @@ class ColumnStep:
         else:
             if self.clip is not None or self.scale is not None:
                 fail("categorical columns can't be clipped or scaled")
+            if self.valid_range is not None:
+                fail("valid_range is for numeric columns; use missing_codes instead")
             if self.encode is not None and self.encode not in ENCODERS:
                 fail(f"encode must be one of {sorted(ENCODERS)}, got {self.encode!r}")
 
@@ -127,7 +147,7 @@ class Recipe:
     @classmethod
     def from_dict(cls, d: dict) -> "Recipe":
         _check_keys(d, RECIPE_KEYS, "recipe")
-        if d.get("format_version") != FORMAT_VERSION:
+        if d.get("format_version") not in READABLE_FORMATS:
             raise RecipeError(f"unsupported recipe format_version {d.get('format_version')!r}")
         _check_keys(d.get("split", {}), SPLIT_KEYS, "split")
         return cls(
@@ -185,15 +205,18 @@ def default_recipe(
 RECIPE_KEYS = {"format_version", "recipe_id", "sklearn_version", "target", "task", "split",
                "drop", "columns"}  # fmt: skip
 SPLIT_KEYS = {"test_size", "seed", "stratify"}
-STEP_KEYS = {"type", "impute", "fill_value", "clip", "scale", "encode"}
+STEP_KEYS = {"type", "impute", "fill_value", "clip", "scale", "encode", "missing_codes",
+             "valid_range"}  # fmt: skip
 CLIP_KEYS = {"lower_percentile", "upper_percentile"}
+RANGE_KEYS = {"min", "max"}
 
 
 def _step_to_dict(step: ColumnStep) -> dict:
     """Leave out unset options so the JSON stays short and readable."""
     d = {key: value for key, value in asdict(step).items() if value is not None}
-    if "clip" in d:
-        d["clip"] = {key: value for key, value in d["clip"].items() if value is not None}
+    for nested in ("clip", "valid_range"):
+        if nested in d:
+            d[nested] = {key: value for key, value in d[nested].items() if value is not None}
     return d
 
 
@@ -203,7 +226,13 @@ def _step_from_dict(name: str, d: dict) -> ColumnStep:
     if clip is not None:
         _check_keys(clip, CLIP_KEYS, f"column {name!r} clip")
         clip = Clip(**clip)
-    return ColumnStep(**{**d, "type": ColumnType(d["type"]), "clip": clip})
+    valid_range = d.get("valid_range")
+    if valid_range is not None:
+        _check_keys(valid_range, RANGE_KEYS, f"column {name!r} valid_range")
+        valid_range = ValidRange(**valid_range)
+    return ColumnStep(
+        **{**d, "type": ColumnType(d["type"]), "clip": clip, "valid_range": valid_range}
+    )
 
 
 def _check_keys(d: dict, allowed: set[str], where: str) -> None:
@@ -226,12 +255,36 @@ def _validate_clip(clip: Clip, fail) -> None:
         fail(f"clip lower_percentile ({low}) must be below upper_percentile ({high})")
 
 
+def _validate_codes(codes, fail) -> None:
+    if not isinstance(codes, list) or not codes:
+        fail("missing_codes must be a non-empty list, e.g. [98] or ['?']")
+    for code in codes:
+        # bool is a subclass of int, but True/False as a "missing code" is almost surely a mistake
+        if isinstance(code, bool) or not isinstance(code, (int, float, str)):
+            fail(f"missing codes must be numbers or text, got {code!r}")
+        if isinstance(code, float) and math.isnan(code):
+            fail("NaN is already missing; it can't be a missing code")
+        if isinstance(code, str) and not code.strip():
+            fail("an empty missing code is already read as missing")
+    if len(set(codes)) != len(codes):
+        fail(f"duplicate missing codes in {codes}")
+
+
+def _validate_range(valid_range: ValidRange, fail) -> None:
+    low, high = valid_range.min, valid_range.max
+    if low is None and high is None:
+        fail("valid_range needs a min, a max, or both")
+    if low is not None and high is not None and low > high:
+        fail(f"valid_range min ({low}) must not be above max ({high})")
+
+
 # ---------- smart defaults from the profile ----------
 
 
 def refine_with_profile(recipe: Recipe, profile: DatasetProfile) -> Recipe:
     """Adjust default strategies using what the training-split profile found.
 
+    - missing codes     -> mark them missing (-999, 98, "?", an impossible 0, ...)
     - outliers (>=2%)   -> cap at the 1st/99th percentile on the side(s) that have them
     - strongly skewed   -> robust scaling instead of standard
     - many categories   -> ordinal instead of one-hot (avoids hundreds of columns)
@@ -255,6 +308,10 @@ def refine_with_profile(recipe: Recipe, profile: DatasetProfile) -> Recipe:
             del recipe.columns[name]
             recipe.drop[name] = "constant in the training split"
             continue
+        if column is not None and column.sentinels:
+            codes = [s.value.strip() if isinstance(s.value, str) else s.value
+                     for s in column.sentinels]  # fmt: skip
+            step.missing_codes = list(dict.fromkeys(codes))  # " ? " and "?" -> one code
         stats = column.numeric if column else None
         if step.type == ColumnType.NUMERIC and stats is not None:
             if "outliers" in found:
@@ -314,6 +371,7 @@ def apply_steps_table(recipe: Recipe, table: pd.DataFrame) -> Recipe:
                 fill = float(fill)
             except ValueError:
                 raise RecipeError(f"column {name!r}: fill_value must be a number") from None
+        before = recipe.columns[name]
         columns[name] = ColumnStep(
             type=col_type,
             impute=row["impute"],
@@ -321,8 +379,64 @@ def apply_steps_table(recipe: Recipe, table: pd.DataFrame) -> Recipe:
             clip=None if low is None and high is None else Clip(low, high),
             scale=row["scale"],
             encode=row["encode"],
+            # Set in the stateless-fixes table, not this one: carry them over unchanged.
+            missing_codes=copy.deepcopy(before.missing_codes),
+            valid_range=copy.deepcopy(before.valid_range),
         )
     return Recipe(columns, recipe.target, recipe.task, drop, copy.deepcopy(recipe.split))
+
+
+# ---------- stateless fixes table (missing codes, valid ranges), used by the UI ----------
+
+FIXES_COLUMNS = ["column", "type", "missing_codes", "valid_min", "valid_max"]
+
+
+def fixes_table(recipe: Recipe) -> pd.DataFrame:
+    """One row per column; missing codes as comma-separated text, e.g. "98, ?"."""
+    rows = []
+    for name, step in recipe.columns.items():
+        valid = step.valid_range or ValidRange()
+        rows.append(
+            {
+                "column": name,
+                "type": str(step.type),
+                "missing_codes": ", ".join(str(c) for c in step.missing_codes or []),
+                "valid_min": valid.min,
+                "valid_max": valid.max,
+            }
+        )
+    return pd.DataFrame(rows, columns=FIXES_COLUMNS)
+
+
+def apply_fixes_table(recipe: Recipe, table: pd.DataFrame) -> Recipe:
+    """A new recipe with the table's missing codes and valid ranges. Raises RecipeError."""
+    recipe = copy.deepcopy(recipe)
+    for row in table.to_dict("records"):
+        row = {key: (None if _is_blank(value) else value) for key, value in row.items()}
+        step = recipe.columns[row["column"]]
+        step.missing_codes = parse_codes(row["missing_codes"] or "", step.type)
+        low, high = row["valid_min"], row["valid_max"]
+        step.valid_range = None if low is None and high is None else ValidRange(low, high)
+    recipe.validate()
+    return recipe
+
+
+def parse_codes(text: str, col_type: ColumnType) -> list[float | int | str] | None:
+    """ "98, -999, ?" -> [98, -999, "?"]. Numbers stay numbers in numeric columns;
+    in categorical columns every code is text (the marker matches "96" and 96 alike)."""
+    codes = []
+    for token in (part.strip() for part in str(text).split(",")):
+        if not token:
+            continue
+        if col_type == ColumnType.NUMERIC:
+            try:
+                number = float(token)
+                token = int(number) if number.is_integer() else number
+            except ValueError:
+                pass  # text in a numeric column, e.g. "?"
+        if token not in codes:
+            codes.append(token)
+    return codes or None
 
 
 def _is_blank(value) -> bool:

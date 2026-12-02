@@ -14,13 +14,16 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+from preppipe.compiler import count_marked_missing
 from preppipe.export import build_exports, zip_exports
 from preppipe.io import CANDIDATE_DELIMITERS, load_csv_bytes
 from preppipe.profile import DatasetProfile, profile_dataset
 from preppipe.recipe import (
     RecipeError,
+    apply_fixes_table,
     apply_steps_table,
     default_recipe,
+    fixes_table,
     refine_with_profile,
     steps_table,
 )
@@ -48,7 +51,10 @@ def main():
     if split is None:
         return
     profile = profile_stage(split, schema, target)
-    recipe = recipe_stage(split, schema, profile)
+    base = fixes_stage(split, schema, profile)
+    if base is None:
+        return
+    recipe = recipe_stage(base)
     if recipe is not None:
         export_stage(split, recipe)
 
@@ -259,8 +265,8 @@ def profile_stage(split, schema, target) -> DatasetProfile:
         else:
             st.dataframe(issues, hide_index=True, width="stretch")
             if (issues["issue"] == "sentinel").any():
-                st.caption("Replacing missing-value codes is coming in a later version; for now "
-                           "they are treated as ordinary values.")  # fmt: skip
+                st.caption("Suspected missing codes are left out of the stats below and "
+                           "pre-filled in step 7 to become missing values.")  # fmt: skip
     with tab_numeric:
         st.dataframe(numeric_table(profile), width="stretch")
     with tab_categorical:
@@ -316,14 +322,57 @@ def categorical_table(profile: DatasetProfile) -> pd.DataFrame:
 # ---------- Stage 4: clean (per-column strategies) ----------
 
 
-def recipe_stage(split, schema, profile):
-    st.header("7. Cleaning recipe")
+def fixes_stage(split, schema, profile):
+    st.header("7. Stateless fixes")
+    st.caption(
+        "Values that mean *missing* become missing before anything else runs, so no later "
+        "step learns from them, and the imputer then fills them. These are fixed rules "
+        "(nothing is learned), so they apply the same way to the test set and the API. "
+        "Missing codes come pre-filled from the profile; remove any that are real values."
+    )
+    base = refine_with_profile(default_recipe(schema, split.target, split.task, split.settings),
+                               profile)  # fmt: skip
+    edited = st.data_editor(
+        fixes_table(base),
+        column_config={
+            "missing_codes": st.column_config.TextColumn(
+                "missing codes", help='Comma-separated, e.g. "98, -999" or "?, unknown"'
+            ),
+            "valid_min": st.column_config.NumberColumn(
+                "valid min", help="Numeric only. Values below this are impossible -> missing"
+            ),
+            "valid_max": st.column_config.NumberColumn(
+                "valid max", help="Numeric only. Values above this are impossible -> missing"
+            ),
+        },
+        disabled=["column", "type"],
+        hide_index=True,
+        width="stretch",
+        key=f"fixes_editor_{state.split_number}",
+    )
+    try:
+        fixed = apply_fixes_table(base, edited)
+    except RecipeError as e:
+        st.error(str(e))
+        return None
+    try:
+        marked = count_marked_missing(fixed, split.train)
+    except ValueError as e:  # e.g. text left in a numeric column
+        st.error(str(e))
+        return None
+    if marked:
+        n = len(split.train)
+        summary = ", ".join(f"`{col}`: {k:,} ({k / n:.1%})" for col, k in marked.items())
+        st.info(f"Values that become missing in the training split: {summary}")
+    return fixed
+
+
+def recipe_stage(base):
+    st.header("8. Cleaning recipe")
     st.caption(
         "Defaults come from the profile. Each row says *how* to prepare a column; the values "
         "(medians, caps, categories) are learned from the training split when the pipeline is fit."
     )
-    base = refine_with_profile(default_recipe(schema, split.target, split.task, split.settings),
-                               profile)  # fmt: skip
     edited = st.data_editor(
         steps_table(base),
         column_config={
@@ -359,7 +408,7 @@ def recipe_stage(split, schema, profile):
 
 
 def export_stage(split, recipe):
-    st.header("8. Pipeline and export")
+    st.header("9. Pipeline and export")
     exports = cached(
         ("exports", state.split_number, recipe.recipe_id),
         lambda: build_exports(recipe, split.train, split.test),

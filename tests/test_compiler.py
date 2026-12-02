@@ -8,10 +8,19 @@ from sklearn.model_selection import StratifiedKFold, cross_val_score
 from sklearn.pipeline import make_pipeline
 from sklearn.utils.validation import check_is_fitted
 
-from preppipe.compiler import compile_recipe
-from preppipe.recipe import Clip, ColumnStep, Recipe
-from preppipe.schema import ColumnType
-from preppipe.split import TaskType
+from preppipe.compiler import compile_recipe, count_marked_missing
+from preppipe.profile import profile_dataset
+from preppipe.recipe import (
+    Clip,
+    ColumnStep,
+    Recipe,
+    ValidRange,
+    default_recipe,
+    refine_with_profile,
+)
+from preppipe.schema import ColumnType, infer_schema
+from preppipe.split import SplitSettings, TaskType, split_data
+from preppipe.synthetic import make_synthetic
 
 NUM, CAT = ColumnType.NUMERIC, ColumnType.CATEGORICAL
 
@@ -147,3 +156,59 @@ def test_fitted_pipeline_survives_joblib_round_trip(fitted, train, tmp_path):
     path = tmp_path / "fitted.joblib"
     joblib.dump(fitted, path)
     pd.testing.assert_frame_equal(joblib.load(path).transform(train), fitted.transform(train))
+
+
+# ---------- stateless fixes (missing codes, valid ranges) ----------
+
+
+def test_codes_are_marked_before_anything_learns_from_them():
+    """If the 98s reached the imputer, its mean would be pulled far above 2."""
+    train = pd.DataFrame({"late": [1.0, 2.0, 3.0, 98.0, 98.0]})
+    recipe = Recipe({"late": ColumnStep(NUM, impute="mean", missing_codes=[98])})
+    pipeline = compile_recipe(recipe).fit(train)
+
+    column_steps = pipeline.named_steps["prepare"].named_transformers_["numeric_0"]
+    assert [name for name, _ in column_steps.steps] == ["mark_missing", "impute"]
+    assert column_steps.named_steps["impute"].statistics_[0] == 2.0
+    assert pipeline.transform(train)["late"].tolist() == [1, 2, 3, 2, 2]  # one row per row
+
+
+def test_out_of_range_values_become_missing_then_imputed():
+    train = pd.DataFrame({"age": [0.0, 20.0, 30.0, 40.0, 150.0]})
+    step = ColumnStep(NUM, impute="median", valid_range=ValidRange(1, 120))
+    out = compile_recipe(Recipe({"age": step})).fit_transform(train)
+    assert out["age"].tolist() == [30, 20, 30, 40, 30]  # median of 20, 30, 40
+
+
+def test_count_marked_missing():
+    df = pd.DataFrame({"age": [0.0, 25.0, np.nan], "city": ["?", "NY", "LA"], "x": [1, 2, 3]})
+    recipe = Recipe(
+        {
+            "age": ColumnStep(NUM, valid_range=ValidRange(min=1)),
+            "city": ColumnStep(CAT, missing_codes=["?"]),
+            "x": ColumnStep(NUM, impute="median"),
+        }
+    )
+    # The NaN that was already missing doesn't count; "x" has no fixes at all.
+    assert count_marked_missing(recipe, df) == {"age": 1, "city": 1}
+
+
+def test_sample_dataset_problems_are_gone_after_the_fitted_pipeline():
+    """End to end: profile -> default recipe -> fit on train -> transform test."""
+    df = make_synthetic()
+    task = TaskType.CLASSIFICATION
+    split = split_data(df, "default", SplitSettings(seed=0), task)
+    schema = infer_schema(split.train)
+    profile = profile_dataset(split.train, schema, "default")
+    recipe = refine_with_profile(default_recipe(schema, "default", task), profile)
+    for name in ("age", "late_30_59_days"):
+        recipe.columns[name].scale = None  # keep the original units to check them
+
+    pipeline = compile_recipe(recipe).fit(split.train)
+    out = pipeline.transform(split.test)
+
+    assert len(out) == len(split.test)
+    assert out["age"].min() >= 21  # no age 0
+    assert out["late_30_59_days"].max() < 98  # no 98 code
+    assert "region_?" not in out.columns  # "?" is not its own category
+    assert out.notna().all().all()  # every marked value was imputed

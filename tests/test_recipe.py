@@ -6,17 +6,23 @@ import pytest
 
 from preppipe.profile import profile_dataset
 from preppipe.recipe import (
+    FORMAT_VERSION,
     Clip,
     ColumnStep,
     Recipe,
     RecipeError,
+    ValidRange,
+    apply_fixes_table,
     apply_steps_table,
     default_recipe,
+    fixes_table,
+    parse_codes,
     refine_with_profile,
     steps_table,
 )
 from preppipe.schema import ColumnType, infer_schema
 from preppipe.split import SplitSettings, TaskType
+from preppipe.synthetic import make_synthetic
 
 NUM, CAT = ColumnType.NUMERIC, ColumnType.CATEGORICAL
 
@@ -62,7 +68,7 @@ def test_json_round_trip(recipe):
 def test_json_has_metadata_and_omits_unset_options(recipe):
     d = json.loads(recipe.to_json())
 
-    assert d["format_version"] == 1
+    assert d["format_version"] == FORMAT_VERSION
     assert d["recipe_id"] == recipe.recipe_id
     assert "sklearn_version" in d
     assert d["columns"]["income"] == {
@@ -70,6 +76,31 @@ def test_json_has_metadata_and_omits_unset_options(recipe):
         "impute": "median",
         "clip": {"upper_percentile": 99},
     }
+
+
+def test_stateless_fixes_round_trip_through_json(recipe):
+    recipe.columns["age"].missing_codes = [0, -999]
+    recipe.columns["age"].valid_range = ValidRange(min=18)
+    recipe.columns["city"].missing_codes = ["?"]
+    d = json.loads(recipe.to_json())
+
+    assert d["columns"]["age"]["missing_codes"] == [0, -999]
+    assert d["columns"]["age"]["valid_range"] == {"min": 18}  # unset max is left out
+    assert Recipe.from_json(recipe.to_json()) == recipe
+
+
+def test_version_1_recipes_still_load(recipe):
+    """v2 only added optional keys, so a v1 file means exactly the same thing."""
+    d = recipe.to_dict()
+    d["format_version"] = 1
+    assert Recipe.from_dict(d) == recipe
+
+
+def test_unknown_valid_range_key_is_rejected(recipe):
+    d = recipe.to_dict()
+    d["columns"]["age"]["valid_range"] = {"lower": 0}
+    with pytest.raises(RecipeError, match="unknown key"):
+        Recipe.from_dict(d)
 
 
 # ---------- rule 4: strategies, never learned values ----------
@@ -136,6 +167,18 @@ def test_recipe_id_is_stable_and_tracks_changes(recipe):
         ),  # fmt: skip
         pytest.param(ColumnStep(NUM, clip=Clip(99, 1)), "must be below", id="clip-reversed"),
         pytest.param(ColumnStep(ColumnType.DATETIME), "drop the column", id="datetime"),
+        pytest.param(ColumnStep(NUM, missing_codes=[]), "non-empty list", id="no-codes"),
+        pytest.param(ColumnStep(NUM, missing_codes=[True]), "numbers or text", id="bool-code"),
+        pytest.param(ColumnStep(NUM, missing_codes=[float("nan")]), "already missing", id="nan"),
+        pytest.param(ColumnStep(CAT, missing_codes=["  "]), "empty missing", id="blank-code"),
+        pytest.param(ColumnStep(NUM, missing_codes=[98, 98]), "duplicate", id="dup-codes"),
+        pytest.param(ColumnStep(NUM, valid_range=ValidRange()), "needs a min", id="empty-range"),
+        pytest.param(
+            ColumnStep(NUM, valid_range=ValidRange(10, 1)), "must not be above", id="range-reversed"
+        ),  # fmt: skip
+        pytest.param(
+            ColumnStep(CAT, valid_range=ValidRange(0, 1)), "for numeric columns", id="range-cat"
+        ),  # fmt: skip
     ],
 )
 def test_invalid_column_step(step, message):
@@ -223,6 +266,20 @@ def test_refine_uses_ordinal_for_many_categories():
     assert profiled_recipe(df).columns["zip"].encode == "ordinal"
 
 
+def test_refine_marks_the_sample_datasets_codes_as_missing():
+    df = make_synthetic()
+    recipe = profiled_recipe(df, target="default", task=TaskType.CLASSIFICATION)
+    assert recipe.columns["age"].missing_codes == [0]
+    assert recipe.columns["late_30_59_days"].missing_codes == [98]
+    assert recipe.columns["region"].missing_codes == ["?"]
+    assert recipe.columns["monthly_income"].missing_codes is None
+
+
+def test_refine_strips_text_codes_and_merges_duplicates():
+    df = pd.DataFrame({"x": ["a", "b", "?", " ? "] * 50})
+    assert profiled_recipe(df).columns["x"].missing_codes == ["?"]
+
+
 def test_refine_leaves_clean_columns_and_the_input_alone():
     df = pd.DataFrame({"x": np.random.default_rng(0).normal(0, 1, 500)})
     schema = infer_schema(df)
@@ -277,3 +334,60 @@ def test_invalid_table_edits_raise(recipe, column, field, value, message):
     table.loc[table["column"] == column, field] = value
     with pytest.raises(RecipeError, match=message):
         apply_steps_table(recipe, table)
+
+
+def test_steps_table_edits_keep_the_stateless_fixes(recipe):
+    recipe.columns["age"].missing_codes = [0]
+    recipe.columns["age"].valid_range = ValidRange(max=120)
+    table = steps_table(recipe)
+    table.loc[table["column"] == "age", "scale"] = "robust"
+    edited = apply_steps_table(recipe, table)
+    assert edited.columns["age"].missing_codes == [0]
+    assert edited.columns["age"].valid_range == ValidRange(max=120)
+
+
+# ---------- stateless fixes table ----------
+
+
+def test_fixes_table_round_trip(recipe):
+    recipe.columns["age"].missing_codes = [0, -999]
+    recipe.columns["age"].valid_range = ValidRange(1, 120)
+    recipe.columns["city"].missing_codes = ["?", "unknown"]
+    assert apply_fixes_table(recipe, fixes_table(recipe)) == recipe
+
+
+def test_fixes_table_edits_become_a_new_recipe(recipe):
+    table = fixes_table(recipe).set_index("column")
+    table.loc["age", "missing_codes"] = "0, -999"
+    table.loc["age", "valid_min"] = 18.0
+    table.loc["city", "missing_codes"] = "?"
+    edited = apply_fixes_table(recipe, table.reset_index())
+
+    assert edited.columns["age"].missing_codes == [0, -999]
+    assert edited.columns["age"].valid_range == ValidRange(min=18.0)
+    assert edited.columns["city"].missing_codes == ["?"]
+    assert recipe.columns["age"].missing_codes is None  # the original is unchanged
+
+
+def test_invalid_fixes_table_edits_raise(recipe):
+    table = fixes_table(recipe)
+    table.loc[table["column"] == "city", "valid_min"] = 0.0
+    with pytest.raises(RecipeError, match="column 'city'"):
+        apply_fixes_table(recipe, table)
+
+
+@pytest.mark.parametrize(
+    "text, col_type, expected",
+    [
+        ("98", NUM, [98]),
+        ("98, -999, 9.5", NUM, [98, -999, 9.5]),
+        ("98.0", NUM, [98]),  # written the way a user writes it
+        ("?, 98", NUM, ["?", 98]),  # text in a numeric column
+        ("?, 96", CAT, ["?", "96"]),  # categorical codes are always text
+        (" unknown , ? ,", CAT, ["unknown", "?"]),  # spaces and empty parts ignored
+        ("98, 98.0", NUM, [98]),  # duplicates merged
+        ("", NUM, None),
+    ],
+)
+def test_parse_codes(text, col_type, expected):
+    assert parse_codes(text, col_type) == expected

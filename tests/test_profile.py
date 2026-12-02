@@ -4,6 +4,7 @@ import pytest
 
 from preppipe.profile import (
     Severity,
+    find_isolated_zero,
     find_numeric_sentinels,
     find_text_sentinels,
     profile_column,
@@ -87,6 +88,29 @@ def test_stats_exclude_sentinel_codes(profile):
     co = profile.columns["co"].numeric
     assert co.min > -200  # the -200s are left out of the stats...
     assert co.n_outliers < 10  # ...so they don't show up as 100 "outliers"
+
+
+def test_impossible_zero_is_detected_even_inside_the_fences():
+    """Give Me Some Credit has age 0. Ages 21-85 spread wide, so 0 is inside the IQR
+    fences and the fence check misses it; the gap to the next value gives it away."""
+    ages = pd.Series([0.0] * 3 + list(np.linspace(21, 85, 500)), name="age")
+    assert find_numeric_sentinels(ages) == []
+    p = profile_column(ages, NUM)
+    assert [(s.value, s.count) for s in p.sentinels] == [(0, 3)]
+    assert p.numeric.min >= 21  # and the 0s are left out of the stats
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        pytest.param([0.0] * 300 + [1.0, 2.0, 3.0] * 100, id="zeros-are-common"),
+        pytest.param([0.0] * 3 + list(np.linspace(0.1, 100, 500)), id="values-near-zero"),
+        pytest.param([0.0] * 3 + [-5.0] + list(np.linspace(20, 80, 500)), id="has-negatives"),
+        pytest.param([0.0] + [30.0] * 10, id="too-few-values"),
+    ],
+)
+def test_genuine_zeros_are_not_flagged(values):
+    assert find_isolated_zero(pd.Series(values)) == []
 
 
 def test_single_extreme_value_is_an_outlier_not_a_sentinel():

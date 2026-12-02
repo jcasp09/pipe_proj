@@ -13,6 +13,7 @@ not in the recipe (the target, dropped or unexpected columns) is left out.
 
 import json
 
+import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
@@ -25,7 +26,8 @@ from sklearn.preprocessing import (
 )
 
 from preppipe.recipe import ColumnStep, Recipe, _step_to_dict
-from preppipe.transformers import PercentileClipper
+from preppipe.schema import ColumnType
+from preppipe.transformers import MissingValueMarker, PercentileClipper
 
 SCALER_CLASSES = {"standard": StandardScaler, "minmax": MinMaxScaler, "robust": RobustScaler}
 
@@ -48,12 +50,23 @@ def compile_recipe(recipe: Recipe) -> Pipeline:
 
 
 def build_column_pipeline(step: ColumnStep) -> Pipeline | str:
-    """The steps for one column, in order: clip -> impute -> scale/encode.
+    """The steps for one column, in order: mark missing -> clip -> impute -> scale/encode.
 
-    Clipping runs before imputation so the percentiles come from real values only,
-    not from values the imputer filled in. Returns "passthrough" if there is nothing to do.
+    Missing codes are marked first, so no later step learns from them (a pile of 98s
+    would otherwise shift the caps and the mean). Clipping runs before imputation so
+    the percentiles come from real values only, not from values the imputer filled in.
+    Returns "passthrough" if there is nothing to do.
     """
     steps = []
+    if step.missing_codes is not None or step.valid_range is not None:
+        valid = step.valid_range
+        marker = MissingValueMarker(
+            missing_codes=step.missing_codes,
+            valid_min=valid.min if valid else None,
+            valid_max=valid.max if valid else None,
+            numeric=step.type == ColumnType.NUMERIC,
+        )
+        steps.append(("mark_missing", marker))
     if step.clip is not None:
         steps.append(
             ("clip", PercentileClipper(step.clip.lower_percentile, step.clip.upper_percentile))
@@ -75,6 +88,22 @@ def build_column_pipeline(step: ColumnStep) -> Pipeline | str:
             ("encode", OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1))
         )
     return Pipeline(steps) if steps else "passthrough"
+
+
+def count_marked_missing(recipe: Recipe, df: pd.DataFrame) -> dict[str, int]:
+    """How many values per column the stateless fixes turn into missing (for previews).
+
+    The marker learns nothing, so running it on the training split leaks nothing.
+    """
+    counts = {}
+    for name, step in recipe.columns.items():
+        column_pipeline = build_column_pipeline(step)
+        if column_pipeline == "passthrough" or column_pipeline.steps[0][0] != "mark_missing":
+            continue
+        before = int(df[name].isna().sum())
+        after = int(column_pipeline.steps[0][1].fit_transform(df[[name]])[name].isna().sum())
+        counts[name] = after - before
+    return counts
 
 
 def _group_columns(recipe: Recipe) -> dict[str, list[str]]:

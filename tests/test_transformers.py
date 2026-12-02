@@ -4,7 +4,7 @@ import pytest
 from sklearn.base import clone
 from sklearn.exceptions import NotFittedError
 
-from preppipe.transformers import PercentileClipper
+from preppipe.transformers import MissingValueMarker, PercentileClipper
 
 
 @pytest.fixture
@@ -62,3 +62,56 @@ def test_works_with_sklearn_tools(train):
     out = clipper.set_output(transform="pandas").fit_transform(train)
     assert isinstance(out, pd.DataFrame)
     assert list(out.columns) == ["x", "y"]
+
+
+# ---------- MissingValueMarker (stateless: nothing is learned) ----------
+
+
+def test_marks_codes_and_out_of_range_values_and_keeps_every_row():
+    df = pd.DataFrame({"age": [0.0, 25.0, 98.0, 130.0, np.nan]})
+    out = MissingValueMarker(missing_codes=[98], valid_min=1, valid_max=120).fit_transform(df)
+    assert out.shape == (5, 1)  # rule 6: values become missing, rows are never dropped
+    assert out["age"].tolist()[1] == 25
+    assert out["age"].isna().tolist() == [True, False, True, True, True]
+
+
+def test_text_codes_in_a_numeric_column_stored_as_text():
+    """CSV columns with a "?" in them load as text: "12" must still become 12.0."""
+    df = pd.DataFrame({"x": ["12", "?", " ? ", "98"]})
+    out = MissingValueMarker(missing_codes=["?", 98]).fit_transform(df)
+    assert out["x"].dtype == float
+    assert out["x"].isna().tolist() == [False, True, True, True]
+
+
+def test_leftover_text_in_a_numeric_column_raises_with_its_name():
+    df = pd.DataFrame({"x": ["12", "n/a"]})
+    with pytest.raises(ValueError, match="column 'x': 'n/a' is not a number"):
+        MissingValueMarker(missing_codes=["?"]).fit_transform(df)
+
+
+def test_categorical_codes_become_nan_that_the_imputer_recognizes():
+    df = pd.DataFrame({"region": ["north", "?", "south", None], "code": [1, 96, 2, 96]})
+    out = MissingValueMarker(missing_codes=["?", "96"], numeric=False).fit_transform(df)
+    assert out["region"].tolist()[0] == "north"
+    assert out["region"].isna().tolist() == [False, True, False, True]
+    assert out["code"].isna().tolist() == [False, True, False, True]  # "96" matches 96
+    # SimpleImputer only treats real NaN (not None or "?") as missing in text columns
+    assert all(v != v for v in out["region"][out["region"].isna()])
+
+
+def test_marker_learns_nothing_from_the_data():
+    """Fit on one dataset or another: the same input gives the same output."""
+    marker = MissingValueMarker(missing_codes=[-999], valid_min=0)
+    new = pd.DataFrame({"x": [-999.0, -1.0, 5.0]})
+    a = clone(marker).fit(pd.DataFrame({"x": [1.0, 2.0]})).transform(new)
+    b = clone(marker).fit(pd.DataFrame({"x": [-999.0] * 50})).transform(new)
+    pd.testing.assert_frame_equal(a, b)
+
+
+def test_marker_works_with_sklearn_tools():
+    marker = MissingValueMarker(missing_codes=[98], valid_min=0)
+    assert clone(marker).get_params()["missing_codes"] == [98]
+    with pytest.raises(NotFittedError):
+        marker.transform(pd.DataFrame({"x": [1.0]}))
+    out = marker.set_output(transform="pandas").fit_transform(pd.DataFrame({"x": [1.0, 98.0]}))
+    assert list(out.columns) == ["x"]

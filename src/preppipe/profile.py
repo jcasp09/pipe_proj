@@ -21,6 +21,9 @@ SENTINEL_MIN_COUNT = 3  # ...and repeat, unlike a genuine one-off extreme value
 SENTINEL_MIN_FRAC = 0.001
 SENTINEL_EDGE_VALUES = 5  # how many of the lowest/highest distinct values to check
 MAX_SENTINELS_PER_COLUMN = 3
+ZERO_MAX_FRAC = 0.05  # an impossible 0 is rare...
+ZERO_GAP = 0.25  # ...and far below the rest: the smallest other value is >= 25% of the median
+ZERO_MIN_VALUES = 20
 SKEW_WARN = 1.0  # |skewness| above this is "strongly skewed"
 TOP_VALUES = 10
 RARE_CATEGORY_FRAC = 0.01
@@ -138,6 +141,8 @@ def profile_column(s: pd.Series, col_type: ColumnType) -> ColumnProfile:
             Sentinel(value, count, "text in a numeric column")
             for value, count in text_codes.items()
         ] + find_numeric_sentinels(values)
+        if not any(s.value == 0 for s in profile.sentinels):
+            profile.sentinels += find_isolated_zero(values)
         # Stats describe the real values: suspected codes will become missing
         # (a stateless fix), so a pile of -999s shouldn't count as outliers or skew.
         codes = [s.value for s in profile.sentinels if not isinstance(s.value, str)]
@@ -217,6 +222,27 @@ def find_numeric_sentinels(values: pd.Series) -> list[Sentinel]:
             found.append(Sentinel(_plain(value), int(count), reason))
     found.sort(key=lambda s: s.count, reverse=True)
     return found[:MAX_SENTINELS_PER_COLUMN]
+
+
+def find_isolated_zero(values: pd.Series) -> list[Sentinel]:
+    """A few 0s in a column whose real values are all well above 0, like age 0.
+
+    The fence check in find_numeric_sentinels misses these: when the values are
+    spread out (ages 21-85), 0 sits inside the IQR fences. Instead this looks for a
+    gap: no negatives, and even the smallest non-zero value is far from 0 relative
+    to the median. Genuine zeros (counts, amounts) are common or sit next to small values.
+    """
+    if len(values) < ZERO_MIN_VALUES or (values < 0).any():
+        return []
+    n_zero = int((values == 0).sum())
+    positive = values[values > 0]
+    if not n_zero or n_zero > ZERO_MAX_FRAC * len(values) or positive.empty:
+        return []
+    smallest = positive.min()
+    if smallest < ZERO_GAP * positive.median():
+        return []
+    reason = f"0 looks impossible: every other value is at least {smallest:g}"
+    return [Sentinel(0, n_zero, reason)]
 
 
 def find_text_sentinels(text: pd.Series) -> list[Sentinel]:
