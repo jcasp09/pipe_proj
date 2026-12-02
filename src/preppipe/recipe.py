@@ -19,8 +19,10 @@ from preppipe.profile import DatasetProfile
 from preppipe.schema import ColumnInfo, ColumnType, suggest_exclusions
 from preppipe.split import SplitSettings, TaskType
 
-FORMAT_VERSION = 2  # bump when the JSON layout changes
-READABLE_FORMATS = {1, 2}  # v2 added missing_codes / valid_range; v1 files are still valid
+FORMAT_VERSION = 3  # bump when the JSON layout changes
+# Older formats are still valid: each version only added optional keys.
+# v2: missing_codes / valid_range; v3: split.time_column, datetime columns (date_parts)
+READABLE_FORMATS = {1, 2, 3}
 
 NUMERIC_IMPUTE = {"mean", "median", "most_frequent", "constant"}
 CATEGORICAL_IMPUTE = {"most_frequent", "constant"}
@@ -204,7 +206,7 @@ def default_recipe(
 
 RECIPE_KEYS = {"format_version", "recipe_id", "sklearn_version", "target", "task", "split",
                "drop", "columns"}  # fmt: skip
-SPLIT_KEYS = {"test_size", "seed", "stratify"}
+SPLIT_KEYS = {"test_size", "seed", "stratify", "time_column"}
 STEP_KEYS = {"type", "impute", "fill_value", "clip", "scale", "encode", "missing_codes",
              "valid_range"}  # fmt: skip
 CLIP_KEYS = {"lower_percentile", "upper_percentile"}

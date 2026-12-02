@@ -103,3 +103,14 @@ def test_correlation_without_target_shows_only_the_matrix(app):
     at = split_sample(app, target="(no target)")
     assert [t.label for t in at.tabs][-1] == "Between features"
     assert "With target" not in [t.label for t in at.tabs]
+
+
+def test_time_split_on_the_sample(app):
+    app.button(key="use_sample").click().run()
+    app.selectbox(key="target").set_value("default").run()
+    app.selectbox(key="time_column").set_value("signup_date").run()
+    assert app.checkbox(key="stratify").disabled
+    app.button(key="do_split").click().run()
+    assert not app.exception
+    assert "by time: test starts at" in app.success[1].value
+    assert headers(app)[-1] == "10. Pipeline and export"

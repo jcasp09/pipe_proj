@@ -391,3 +391,9 @@ def test_invalid_fixes_table_edits_raise(recipe):
 )
 def test_parse_codes(text, col_type, expected):
     assert parse_codes(text, col_type) == expected
+
+
+def test_time_split_setting_round_trips(recipe):
+    recipe.split = SplitSettings(time_column="signup")
+    again = Recipe.from_json(recipe.to_json())
+    assert again.split.time_column == "signup"

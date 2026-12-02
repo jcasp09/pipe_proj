@@ -155,3 +155,20 @@ def test_cv_snippet_regression_and_no_target():
 def test_cv_snippet_quotes_odd_column_names():
     snippet = cv_snippet(make_recipe(target='it\'s "late"', task=TaskType.CLASSIFICATION))
     compile(snippet, "cv_example.py", "exec")
+
+
+def test_cv_snippet_for_a_time_split_runs_forward_chaining_cv(tmp_path, monkeypatch, capsys):
+    """Shuffled K-fold would train on the future again; a time split gets TimeSeriesSplit."""
+    df = make_df().assign(when=pd.date_range("2024-01-01", periods=200, freq="D"))
+    settings = SplitSettings(time_column="when")
+    split = split_data(df, "default", settings)
+    recipe = make_recipe()
+    recipe.split = settings
+
+    snippet = cv_snippet(recipe)
+    assert "TimeSeriesSplit(n_splits=5)" in snippet and "shuffle" not in snippet
+
+    write_exports(build_exports(recipe, split.train, split.test), tmp_path)
+    monkeypatch.chdir(tmp_path)
+    runpy.run_path("cv_example.py")
+    assert "roc_auc_ovr:" in capsys.readouterr().out

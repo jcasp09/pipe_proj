@@ -158,3 +158,75 @@ def test_unknown_target_raises(credit_df):
 def test_invalid_test_size_raises(credit_df, test_size):
     with pytest.raises(ValueError, match="test_size"):
         split_data(credit_df, "default", SplitSettings(test_size=test_size))
+
+
+# ---------- time-based split (rule 10) ----------
+
+
+@pytest.fixture
+def dated_df(credit_df):
+    """credit_df with one date per row, shuffled so row order says nothing about time."""
+    dates = pd.date_range("2024-01-01", periods=len(credit_df), freq="h")
+    df = credit_df.assign(when=dates.strftime("%Y-%m-%d %H:%M"))  # dates as text, like a CSV
+    return df.sample(frac=1, random_state=0)
+
+
+def test_time_split_trains_on_the_past_and_tests_on_the_future(dated_df):
+    result = split_data(dated_df, "default", SplitSettings(time_column="when"))
+    train_times = pd.to_datetime(result.train["when"])
+    test_times = pd.to_datetime(result.test["when"])
+    assert train_times.max() < result.time_cutoff <= test_times.min()
+    assert len(result.test) == 200  # 20% of 1000, every timestamp distinct
+    assert not result.stratified  # stratifying would mix past and future
+
+
+def test_time_split_returns_rows_in_time_order(dated_df):
+    """TimeSeriesSplit CV on train_raw relies on this."""
+    result = split_data(dated_df, "default", SplitSettings(time_column="when"))
+    assert pd.to_datetime(result.train["when"]).is_monotonic_increasing
+
+
+def test_rows_sharing_a_timestamp_stay_on_one_side():
+    """10 days x 10 rows each: a 25% cut would fall inside day 8; that whole day goes to test."""
+    days = np.repeat(pd.date_range("2024-01-01", periods=10), 10)
+    df = pd.DataFrame({"day": days, "y": np.arange(100) % 2})
+    result = split_data(df, "y", SplitSettings(test_size=0.25, time_column="day"))
+    assert set(result.train["day"]).isdisjoint(set(result.test["day"]))
+    assert len(result.test) == 30
+
+
+def test_rows_without_a_date_are_dropped_and_counted(dated_df):
+    dated_df.iloc[:5, dated_df.columns.get_loc("when")] = None
+    dated_df.iloc[5:8, dated_df.columns.get_loc("when")] = "not a date"
+    result = split_data(dated_df, "default", SplitSettings(time_column="when"))
+    assert result.n_dropped_missing_time == 8
+    assert len(result.train) + len(result.test) == 992
+
+
+def test_time_split_with_duplicate_index_labels_keeps_every_row(dated_df):
+    dated_df.index = [0] * len(dated_df)  # e.g. after a careless concat
+    result = split_data(dated_df, "default", SplitSettings(time_column="when"))
+    assert len(result.train) + len(result.test) == len(dated_df)
+
+
+@pytest.mark.parametrize(
+    "settings, error, message",
+    [
+        pytest.param(
+            SplitSettings(time_column="when", stratify=True),
+            ValueError,
+            "can't be stratified",
+            id="stratify",
+        ),  # fmt: skip
+        pytest.param(SplitSettings(time_column="nope"), KeyError, "not found", id="unknown"),
+    ],
+)
+def test_time_split_errors(dated_df, settings, error, message):
+    with pytest.raises(error, match=message):
+        split_data(dated_df, "default", settings)
+
+
+def test_too_few_distinct_dates_raises():
+    df = pd.DataFrame({"day": ["2024-01-01"] * 9 + ["2024-01-02"], "y": [0, 1] * 5})
+    with pytest.raises(ValueError, match="too few distinct dates"):
+        split_data(df, "y", SplitSettings(test_size=0.5, time_column="day"))

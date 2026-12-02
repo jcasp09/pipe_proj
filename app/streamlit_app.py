@@ -202,20 +202,37 @@ def exclusions_stage(schema, target) -> dict[str, ColumnInfo]:
 
 def split_stage(df, schema, target, task):
     st.header("5. Train/test split")
+    date_columns = [n for n, c in schema.items() if c.type == ColumnType.DATETIME and n != target]
+    time_choice = st.selectbox(
+        "Split by time (optional)",
+        ["(random split)", *date_columns],
+        key="time_column",
+        help="Use when the model will predict data that arrives later: the latest rows "
+        "become the test set, so the test score reflects predicting the future.",
+    )
+    time_column = None if time_choice == "(random split)" else time_choice
+
     a, b, c = st.columns(3)
     test_pct = a.slider("Test size (%)", 5, 50, 20, step=5, key="test_pct")
-    seed = int(b.number_input("Random seed", value=42, step=1, key="seed"))
-    can_stratify = task == TaskType.CLASSIFICATION
+    seed = int(
+        b.number_input(
+            "Random seed", value=42, step=1, key="seed", disabled=time_column is not None
+        )
+    )
+    can_stratify = task == TaskType.CLASSIFICATION and time_column is None
     stratify = c.checkbox(
         "Stratify by target", value=can_stratify, disabled=not can_stratify, key="stratify"
     )
     settings = SplitSettings(
-        test_size=test_pct / 100, seed=seed, stratify=stratify and can_stratify
+        test_size=test_pct / 100,
+        seed=seed,
+        stratify=stratify and can_stratify,
+        time_column=time_column,
     )
 
     # Everything the split (and all later stages) depends on.
     key = (state.get("source"), target, task, tuple(schema), tuple(c.type for c in schema.values()),
-           settings.test_size, settings.seed, settings.stratify)  # fmt: skip
+           settings.test_size, settings.seed, settings.stratify, settings.time_column)  # fmt: skip
 
     if st.button("Split", type="primary", key="do_split"):
         try:
@@ -238,6 +255,10 @@ def split_stage(df, schema, target, task):
     msg = f"Train: {len(split.train):,} rows · Test: {len(split.test):,} rows (locked away)"
     if split.stratified:
         msg += " · stratified"
+    if split.time_cutoff is not None:
+        msg += f" · by time: test starts at {split.time_cutoff}"
+    if split.n_dropped_missing_time:
+        msg += f" · {split.n_dropped_missing_time} rows without a usable date dropped"
     if split.n_dropped_missing_target:
         msg += f" · {split.n_dropped_missing_target} rows without a target dropped"
     st.success(msg)

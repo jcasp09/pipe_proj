@@ -10,6 +10,8 @@ from enum import StrEnum
 import pandas as pd
 from sklearn.model_selection import train_test_split
 
+from preppipe.schema import parse_dates
+
 
 class TaskType(StrEnum):
     CLASSIFICATION = "classification"
@@ -33,6 +35,8 @@ class SplitSettings:
     test_size: float = 0.2
     seed: int = 42
     stratify: bool | None = None  # None = stratify for classification, not regression
+    # Split by time instead: the latest test_size share of rows is the test set.
+    time_column: str | None = None
 
 
 @dataclass
@@ -44,6 +48,8 @@ class SplitResult:
     task: TaskType | None
     stratified: bool
     n_dropped_missing_target: int
+    n_dropped_missing_time: int = 0  # time split only: rows without a usable date
+    time_cutoff: pd.Timestamp | None = None  # time split only: test rows are at/after this
 
 
 def analyze_target(y: pd.Series) -> TargetInfo:
@@ -82,6 +88,7 @@ def split_data(
 
     Rows with a missing target are dropped first. `task` overrides detection
     (the user confirms it in the UI). Without a target, the split is random.
+    With `settings.time_column`, the split is by time instead (see _time_split).
     """
     settings = settings or SplitSettings()
     if not 0 < settings.test_size < 1:
@@ -104,24 +111,65 @@ def split_data(
         stratified = (
             settings.stratify if settings.stratify is not None else task == TaskType.CLASSIFICATION
         )
+        if settings.time_column is not None:
+            if settings.stratify:
+                raise ValueError("a time-based split can't be stratified; turn off stratify")
+            stratified = False
         if stratified:
             if task == TaskType.REGRESSION:
                 raise ValueError("stratified split needs a classification target")
             _check_stratifiable(df[target])
             stratify_labels = df[target]
 
-    train, test = train_test_split(
-        df, test_size=settings.test_size, random_state=settings.seed, stratify=stratify_labels
-    )
-    return SplitResult(
-        train=train,
-        test=test,
+    result = SplitResult(
+        train=pd.DataFrame(),
+        test=pd.DataFrame(),
         settings=settings,
         target=target,
         task=task if target is not None else None,
         stratified=stratified,
         n_dropped_missing_target=n_dropped,
     )
+    if settings.time_column is not None:
+        result.train, result.test, result.time_cutoff, result.n_dropped_missing_time = _time_split(
+            df, settings.time_column, settings.test_size
+        )
+    else:
+        result.train, result.test = train_test_split(
+            df, test_size=settings.test_size, random_state=settings.seed, stratify=stratify_labels
+        )
+    return result
+
+
+def _time_split(df: pd.DataFrame, column: str, test_size: float):
+    """Train on the past, test on the future: the latest rows become the test set.
+
+    A random split would let the model "see the future" during training (e.g. learn
+    from March to predict February), so scores would be too optimistic for data
+    that really arrives later. Rows are split at one cutoff time, so all rows
+    sharing a timestamp land on the same side: train < cutoff <= test.
+    Rows without a usable date can't be placed in time and are dropped (and counted).
+    """
+    if column not in df.columns:
+        raise KeyError(f"time column {column!r} not found")
+    times = parse_dates(df[column])
+    has_time = times.notna()
+    df, times = df[has_time], times[has_time]
+    if len(df) < 2:
+        raise ValueError(f"time column {column!r} has fewer than two usable dates")
+
+    # Sort by time (rows come back in time order, which TimeSeriesSplit CV expects).
+    # By position, not index label: labels may repeat in user data.
+    order = times.reset_index(drop=True).sort_values(kind="stable").index
+    df, times = df.iloc[order], times.iloc[order]
+    cutoff = times.iloc[int(len(times) * (1 - test_size))]
+    is_test = times >= cutoff
+    if is_test.all():
+        raise ValueError(
+            f"the earliest date in {column!r} already falls in the test share; there are too "
+            "few distinct dates to split by time"
+        )
+    return df[~is_test], df[is_test], cutoff, int((~has_time).sum())
 
 
 def _detect_task(present: pd.Series) -> tuple[TaskType, str]:

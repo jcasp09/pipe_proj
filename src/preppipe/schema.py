@@ -107,10 +107,24 @@ def _is_row_counter(present: pd.Series) -> bool:
     return bool((present.sort_values().diff().dropna() == 1).all())
 
 
+def parse_dates(s: pd.Series) -> pd.Series:
+    """Values as datetimes; anything that isn't a date becomes NaT.
+
+    Used everywhere dates are read (type inference, time split, date features),
+    so they all agree on what counts as a date.
+    """
+    if pd.api.types.is_datetime64_any_dtype(s):
+        return s
+    parsed = pd.to_datetime(s, errors="coerce", format="mixed")
+    if not pd.api.types.is_datetime64_any_dtype(parsed):  # mixed time zones -> one zone
+        parsed = pd.to_datetime(s, errors="coerce", format="mixed", utc=True)
+    return parsed
+
+
 def _parses_as_dates(text: pd.Series) -> bool:
     sample = text.head(1000)  # parsing is slow; a sample is enough to decide
     # The parser fills in missing parts ("May" -> May 1st this year), so only
     # strings containing a digit may count as dates.
-    parsed = pd.to_datetime(sample, errors="coerce", format="mixed")
+    parsed = parse_dates(sample)
     is_date = parsed.notna() & sample.str.contains(r"\d")
     return is_date.mean() >= PARSE_FRAC

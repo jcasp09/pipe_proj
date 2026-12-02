@@ -134,6 +134,11 @@ print(prep.fit_transform(train).head())
         model_import = "from sklearn.linear_model import Ridge"
         model, splitter, scoring = "Ridge()", "KFold", "r2"
     seed = recipe.split.seed
+    cv_line = f"{splitter}(n_splits=5, shuffle=True, random_state={seed})"
+    if recipe.split.time_column is not None:
+        # Data split by time: each fold trains on the past and validates on the next
+        # stretch of time. train_raw is saved in time order, which this relies on.
+        splitter, cv_line = "TimeSeriesSplit", "TimeSeriesSplit(n_splits=5)"
     return (
         header
         + f'''{model_import}
@@ -145,7 +150,7 @@ X, y = train.drop(columns=[{recipe.target!r}]), train[{recipe.target!r}]
 
 prep = joblib.load("pipeline_unfitted.joblib")
 model = make_pipeline(prep, {model})
-cv = {splitter}(n_splits=5, shuffle=True, random_state={seed})
+cv = {cv_line}
 scores = cross_val_score(model, X, y, cv=cv, scoring={scoring!r})
 print(f"{scoring}: {{scores.mean():.3f}} +/- {{scores.std():.3f}}")
 '''
