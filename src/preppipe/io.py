@@ -25,6 +25,7 @@ class CsvLoadResult:
     delimiter: str
     has_header: bool
     decimal: str
+    n_empty_rows: int = 0  # rows with no value at all (e.g. trailing ";;;;" lines), dropped
 
 
 def load_csv(
@@ -80,7 +81,11 @@ def _load(source, sample, name, delimiter, has_header, decimal, encoding) -> Csv
     )
     if not has_header:
         df.columns = [f"col_{i}" for i in range(df.shape[1])]
-    return CsvLoadResult(df=df, delimiter=delimiter, has_header=has_header, decimal=decimal)
+    # A row with no value in any column isn't a record (often padding at the end of an
+    # export); dropping it is part of reading the file, not cleaning the data.
+    empty = df.isna().all(axis=1)
+    df = df[~empty].reset_index(drop=True)
+    return CsvLoadResult(df, delimiter, has_header, decimal, n_empty_rows=int(empty.sum()))
 
 
 def detect_delimiter(sample: str) -> str:

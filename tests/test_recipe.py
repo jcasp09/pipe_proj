@@ -435,3 +435,39 @@ def test_date_parts_round_trip_through_json_and_table(recipe):
     table = steps_table(recipe)
     table.loc[table["column"] == "signup", "date_parts"] = "month , dayofweek"
     assert apply_steps_table(recipe, table).columns["signup"].date_parts == ["month", "dayofweek"]
+
+
+# ---------- lessons from the real datasets ----------
+
+
+def test_often_missing_categorical_gets_a_missing_category():
+    rng = np.random.default_rng(0)
+    df = pd.DataFrame(
+        {
+            "specialty": rng.choice(["cardio", "?", "surgery"], 500, p=[0.3, 0.5, 0.2]),
+            "race": rng.choice(["A", "B"], 500),  # complete: keeps most_frequent
+        }
+    )
+    recipe = profiled_recipe(df)
+    assert recipe.columns["specialty"].impute == "constant"
+    assert recipe.columns["specialty"].fill_value == "(missing)"
+    assert recipe.columns["race"].impute == "most_frequent"
+
+
+def test_column_that_is_nearly_all_codes_is_dropped():
+    df = pd.DataFrame(
+        {
+            "weight": ["?"] * 97 + ["[50-75)", "[75-100)", "[50-75)"],
+            "x": np.random.default_rng(0).normal(0, 1, 100),
+        }
+    )
+    recipe = profiled_recipe(df)
+    assert "weight" not in recipe.columns
+    assert "97% missing" in recipe.drop["weight"]
+
+
+def test_day_first_dates_are_recorded_in_the_recipe():
+    df = pd.DataFrame({"Date": ["10/03/2004", "31/03/2004", "11/04/2004"] * 10, "x": range(30)})
+    recipe = profiled_recipe(df)
+    assert recipe.columns["Date"].dayfirst is True
+    assert Recipe.from_json(recipe.to_json()).columns["Date"].dayfirst is True

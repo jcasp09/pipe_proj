@@ -47,9 +47,9 @@ def main():
     if data is None:
         return
     schema = types_stage(data)
-    target, task = target_stage(data, schema)
+    target, task, target_codes = target_stage(data, schema)
     schema = exclusions_stage(schema, target)
-    split = split_stage(data, schema, target, task)
+    split = split_stage(data, schema, target, task, target_codes)
     if split is None:
         return
     profile = profile_stage(split, schema, target)
@@ -121,7 +121,10 @@ def load_upload(upload) -> pd.DataFrame | None:
     except Exception as e:  # show any parsing problem instead of crashing the app
         st.error(f"Could not read the file with these options: {e}")
         return None
-    st.success(f"{upload.name}: {len(result.df):,} rows, {result.df.shape[1]} columns.")
+    msg = f"{upload.name}: {len(result.df):,} rows, {result.df.shape[1]} columns."
+    if result.n_empty_rows:
+        msg += f" {result.n_empty_rows:,} completely empty rows were skipped."
+    st.success(msg)
     return result.df
 
 
@@ -149,13 +152,13 @@ def types_stage(df: pd.DataFrame) -> dict[str, ColumnInfo]:
     return schema
 
 
-def target_stage(df, schema) -> tuple[str | None, TaskType | None]:
+def target_stage(df, schema) -> tuple[str | None, TaskType | None, list]:
     st.header("3. Target")
     options = ["(no target)", *df.columns]
     choice = st.selectbox("Target column (what you want to predict)", options, key="target")
     if choice == "(no target)":
         st.caption("Without a target the split is random and nothing is stratified.")
-        return None, None
+        return None, None, []
 
     try:
         info = analyze_target(df[choice])
@@ -174,12 +177,20 @@ def target_stage(df, schema) -> tuple[str | None, TaskType | None]:
     )
     for warning in info.warnings:
         st.warning(warning)
+    codes = []
+    if info.missing_codes and st.checkbox(
+        f"Treat {info.missing_codes} in the target as missing (drop those rows)",
+        value=True,
+        key="target_codes",
+    ):
+        codes = info.missing_codes
     if task == TaskType.CLASSIFICATION:
-        counts = df[choice].value_counts().rename_axis("class").reset_index(name="rows")
+        labels = df[choice][~df[choice].isin(codes)]
+        counts = labels.value_counts().rename_axis("class").reset_index(name="rows")
         fig = px.bar(counts, x="class", y="rows", height=250)
         fig.update_xaxes(type="category")  # 0/1 labels are classes, not numbers
         st.plotly_chart(fig, width="stretch")
-    return choice, task
+    return choice, task, codes
 
 
 def exclusions_stage(schema, target) -> dict[str, ColumnInfo]:
@@ -200,7 +211,7 @@ def exclusions_stage(schema, target) -> dict[str, ColumnInfo]:
 # ---------- Stage 2: split once, lock away the test set ----------
 
 
-def split_stage(df, schema, target, task):
+def split_stage(df, schema, target, task, target_codes):
     st.header("5. Train/test split")
     date_columns = [n for n, c in schema.items() if c.type == ColumnType.DATETIME and n != target]
     time_choice = st.selectbox(
@@ -228,11 +239,13 @@ def split_stage(df, schema, target, task):
         seed=seed,
         stratify=stratify and can_stratify,
         time_column=time_column,
+        target_missing_codes=target_codes or None,
     )
 
     # Everything the split (and all later stages) depends on.
     key = (state.get("source"), target, task, tuple(schema), tuple(c.type for c in schema.values()),
-           settings.test_size, settings.seed, settings.stratify, settings.time_column)  # fmt: skip
+           settings.test_size, settings.seed, settings.stratify, settings.time_column,
+           tuple(target_codes))  # fmt: skip
 
     if st.button("Split", type="primary", key="do_split"):
         try:
@@ -260,7 +273,7 @@ def split_stage(df, schema, target, task):
     if split.n_dropped_missing_time:
         msg += f" · {split.n_dropped_missing_time} rows without a usable date dropped"
     if split.n_dropped_missing_target:
-        msg += f" · {split.n_dropped_missing_target} rows without a target dropped"
+        msg += f" · {split.n_dropped_missing_target} rows without a target (or coded) dropped"
     st.success(msg)
     return split
 

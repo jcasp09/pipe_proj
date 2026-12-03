@@ -158,3 +158,11 @@ def test_date_features_learn_nothing():
     a = DateFeatures().fit(pd.DataFrame({"d": ["2000-01-01"]})).transform(new)
     b = DateFeatures().fit(pd.DataFrame({"d": ["2024-12-31"] * 10})).transform(new)
     pd.testing.assert_frame_equal(a, b)
+
+
+def test_day_first_setting_is_fixed_not_detected_per_batch():
+    """Training data proved day-first; a later batch with only ambiguous dates
+    ("01/02/2005") must still be read day-first, i.e. 1 February."""
+    features = DateFeatures(["month"], dayfirst=True).fit(pd.DataFrame({"d": ["31/03/2004"]}))
+    out = features.transform(pd.DataFrame({"d": ["01/02/2005"]}))
+    assert out["d_month"].tolist() == [2]

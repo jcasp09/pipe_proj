@@ -16,20 +16,23 @@ import pandas as pd
 import sklearn
 
 from preppipe.profile import DatasetProfile
-from preppipe.schema import ColumnInfo, ColumnType, suggest_exclusions
+from preppipe.schema import NEAR_EMPTY_FRAC, ColumnInfo, ColumnType, suggest_exclusions
 from preppipe.split import SplitSettings, TaskType
 from preppipe.transformers import DATE_PARTS
 
-FORMAT_VERSION = 3  # bump when the JSON layout changes
+FORMAT_VERSION = 4  # bump when the JSON layout changes
 # Older formats are still valid: each version only added optional keys.
-# v2: missing_codes / valid_range; v3: split.time_column, datetime columns (date_parts)
-READABLE_FORMATS = {1, 2, 3}
+# v2: missing_codes / valid_range; v3: split.time_column, datetime columns (date_parts);
+# v4: dayfirst for datetime columns, split.target_missing_codes
+READABLE_FORMATS = {1, 2, 3, 4}
 
 NUMERIC_IMPUTE = {"mean", "median", "most_frequent", "constant"}
 CATEGORICAL_IMPUTE = {"most_frequent", "constant"}
 SCALERS = {"standard", "minmax", "robust"}
 ENCODERS = {"onehot", "ordinal"}
 CLIP_SUGGEST_FRAC = 0.02  # suggest capping when at least this share is beyond the IQR fences
+MISSING_CATEGORY_FRAC = 0.05  # categoricals missing this often get "(missing)" as a category
+MISSING_CATEGORY = "(missing)"
 RECIPE_COLUMN_TYPES = {ColumnType.NUMERIC, ColumnType.CATEGORICAL, ColumnType.DATETIME}
 DEFAULT_DATE_PARTS = ["year", "month", "dayofweek"]
 
@@ -72,6 +75,7 @@ class ColumnStep:
     missing_codes: list[float | int | str] | None = None  # e.g. [98] or ["?"] -> missing
     valid_range: ValidRange | None = None  # numeric only
     date_parts: list[str] | None = None  # datetime only (required), e.g. ["year", "month"]
+    dayfirst: bool | None = None  # datetime only: True reads "10/03/2004" as 10 March
 
     def validate(self, name: str) -> None:
         def fail(msg: str):
@@ -100,9 +104,11 @@ class ColumnStep:
                 fail("datetime columns take date_parts, impute and scale only")
             if self.scale is not None and self.scale not in SCALERS:
                 fail(f"scale must be one of {sorted(SCALERS)}, got {self.scale!r}")
+            if self.dayfirst is not None and not isinstance(self.dayfirst, bool):
+                fail(f"dayfirst must be true or false, got {self.dayfirst!r}")
             return
-        if self.date_parts is not None:
-            fail("date_parts is only for datetime columns")
+        if self.date_parts is not None or self.dayfirst is not None:
+            fail("date_parts and dayfirst are only for datetime columns")
 
         if self.type == ColumnType.NUMERIC:
             if self.valid_range is not None:
@@ -232,9 +238,9 @@ def default_recipe(
 
 RECIPE_KEYS = {"format_version", "recipe_id", "sklearn_version", "target", "task", "split",
                "drop", "columns"}  # fmt: skip
-SPLIT_KEYS = {"test_size", "seed", "stratify", "time_column"}
+SPLIT_KEYS = {"test_size", "seed", "stratify", "time_column", "target_missing_codes"}
 STEP_KEYS = {"type", "impute", "fill_value", "clip", "scale", "encode", "missing_codes",
-             "valid_range", "date_parts"}  # fmt: skip
+             "valid_range", "date_parts", "dayfirst"}  # fmt: skip
 CLIP_KEYS = {"lower_percentile", "upper_percentile"}
 RANGE_KEYS = {"min", "max"}
 
@@ -314,10 +320,15 @@ def refine_with_profile(recipe: Recipe, profile: DatasetProfile) -> Recipe:
 
     - missing codes     -> mark them missing (-999, 98, "?", an impossible 0, ...)
     - dates with times  -> add the hour to the date parts
+    - day-first dates   -> read them day-first ("10/03/2004" is 10 March)
     - outliers (>=2%)   -> cap at the 1st/99th percentile on the side(s) that have them
     - strongly skewed   -> robust scaling instead of standard
     - many categories   -> ordinal instead of one-hot (avoids hundreds of columns)
     - constant in train -> drop
+    - near-empty once codes are marked (>=95%) -> drop
+    - categorical often missing (>=5%) -> "(missing)" as its own category instead of
+      the most frequent one: whether a value was recorded is often informative
+      (no A1C test done), and filling half a column with one value hides that
 
     Returns a new recipe; the input is not changed. The user can still edit everything.
     """
@@ -337,6 +348,12 @@ def refine_with_profile(recipe: Recipe, profile: DatasetProfile) -> Recipe:
             del recipe.columns[name]
             recipe.drop[name] = "constant in the training split"
             continue
+        if column is not None and column.missing_frac_after_codes >= NEAR_EMPTY_FRAC:
+            del recipe.columns[name]
+            recipe.drop[name] = (
+                f"{column.missing_frac_after_codes:.0%} missing once codes are marked"
+            )
+            continue
         if column is not None and column.sentinels:
             codes = [s.value.strip() if isinstance(s.value, str) else s.value
                      for s in column.sentinels]  # fmt: skip
@@ -345,6 +362,8 @@ def refine_with_profile(recipe: Recipe, profile: DatasetProfile) -> Recipe:
         if step.date_parts is not None and dates is not None and dates.has_time:
             if "hour" not in step.date_parts:
                 step.date_parts.append("hour")
+        if step.date_parts is not None and dates is not None and dates.dayfirst:
+            step.dayfirst = True
         stats = column.numeric if column else None
         if step.type == ColumnType.NUMERIC and stats is not None:
             if "outliers" in found:
@@ -356,6 +375,13 @@ def refine_with_profile(recipe: Recipe, profile: DatasetProfile) -> Recipe:
                 step.scale = "robust"
         if step.type == ColumnType.CATEGORICAL and "high_cardinality" in found:
             step.encode = "ordinal"
+        if (
+            step.type == ColumnType.CATEGORICAL
+            and step.impute == "most_frequent"
+            and column is not None
+            and column.missing_frac_after_codes >= MISSING_CATEGORY_FRAC
+        ):
+            step.impute, step.fill_value = "constant", MISSING_CATEGORY
     recipe.validate()
     return recipe
 
@@ -412,6 +438,7 @@ def apply_steps_table(recipe: Recipe, table: pd.DataFrame) -> Recipe:
         columns[name] = ColumnStep(
             type=col_type,
             date_parts=parts,
+            dayfirst=before.dayfirst,  # decided from the profile, not edited in this table
             impute=row["impute"],
             fill_value=fill,
             clip=None if low is None and high is None else Clip(low, high),

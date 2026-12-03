@@ -90,10 +90,14 @@ class DateFeatures(TransformerMixin, BaseEstimator):
     ----------
     parts : sequence of str
         Any of DATE_PARTS. dayofweek is 0 = Monday ... 6 = Sunday.
+    dayfirst : bool
+        Read "10/03/2004" as 10 March. Fixed in the recipe (decided from the training
+        data), never re-detected per batch, so every batch is read the same way.
     """
 
-    def __init__(self, parts=("year", "month", "dayofweek")):
+    def __init__(self, parts=("year", "month", "dayofweek"), dayfirst=False):
         self.parts = parts
+        self.dayfirst = dayfirst
 
     def fit(self, X, y=None):
         unknown = set(self.parts) - set(DATE_PARTS)
@@ -108,7 +112,7 @@ class DateFeatures(TransformerMixin, BaseEstimator):
         X = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X, columns=self.feature_names_in_)
         out = {}
         for name in X.columns:
-            dates = _to_dates(X[name])
+            dates = _to_dates(X[name], self.dayfirst)
             for part in self.parts:
                 out[f"{name}_{part}"] = getattr(dates.dt, _PANDAS_NAME.get(part, part)).astype(
                     float
@@ -126,8 +130,8 @@ class DateFeatures(TransformerMixin, BaseEstimator):
         return np.array([f"{name}_{part}" for name in names for part in self.parts], dtype=object)
 
 
-def _to_dates(s: pd.Series) -> pd.Series:
-    dates = parse_dates(s)
+def _to_dates(s: pd.Series, dayfirst: bool) -> pd.Series:
+    dates = parse_dates(s, dayfirst)
     bad = s[s.notna() & dates.isna()]
     if len(bad):
         raise ValueError(

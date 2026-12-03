@@ -119,3 +119,12 @@ def test_load_csv_bytes_matches_load_csv(write_csv):
 def test_load_csv_bytes_empty_raises():
     with pytest.raises(ValueError, match="empty.csv is empty"):
         load_csv_bytes(b"  \n", "empty.csv")
+
+
+def test_completely_empty_rows_are_skipped(write_csv):
+    """UCI Air Quality ends with ";;;;" padding lines that pandas reads as all-NaN rows."""
+    path = write_csv("a;b\n1;2\n;\n3;\n;\n")
+    result = load_csv(path)
+    assert result.n_empty_rows == 2
+    assert result.df["a"].tolist() == [1, 3]  # a partly empty row is kept: it's real data
+    assert result.df.index.tolist() == [0, 1]

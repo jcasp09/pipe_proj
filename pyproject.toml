@@ -43,6 +43,9 @@ build-backend = "uv_build"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = [
+    "real_data: needs the demo datasets in data/ (skipped if missing); deselect with -m 'not real_data'",
+]
 
 [tool.ruff]
 line-length = 100

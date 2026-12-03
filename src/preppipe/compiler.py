@@ -69,7 +69,7 @@ def build_column_pipeline(step: ColumnStep) -> Pipeline | str:
         )
         steps.append(("mark_missing", marker))
     if step.date_parts is not None:
-        steps.append(("date_parts", DateFeatures(tuple(step.date_parts))))
+        steps.append(("date_parts", DateFeatures(tuple(step.date_parts), bool(step.dayfirst))))
     if step.clip is not None:
         steps.append(
             ("clip", PercentileClipper(step.clip.lower_percentile, step.clip.upper_percentile))

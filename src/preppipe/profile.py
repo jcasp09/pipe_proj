@@ -12,7 +12,7 @@ from enum import IntEnum
 
 import pandas as pd
 
-from preppipe.schema import ColumnInfo, ColumnType, parse_dates
+from preppipe.schema import ColumnInfo, ColumnType, detect_dayfirst, parse_dates
 
 PERCENTILES = (1, 5, 25, 50, 75, 95, 99)
 IQR_FENCE = 1.5  # Tukey: outliers lie beyond Q1 - 1.5*IQR or Q3 + 1.5*IQR
@@ -87,6 +87,7 @@ class DatetimeStats:
     min: pd.Timestamp
     max: pd.Timestamp
     has_time: bool  # any value with a time of day other than midnight
+    dayfirst: bool = False  # written day-first, like "31/03/2004"
 
 
 @dataclass
@@ -105,6 +106,13 @@ class ColumnProfile:
     @property
     def missing_frac(self) -> float:
         return self.n_missing / self.n_rows if self.n_rows else 0.0
+
+    @property
+    def missing_frac_after_codes(self) -> float:
+        """Share missing once the suspected missing codes are marked as missing."""
+        if not self.n_rows:
+            return 0.0
+        return (self.n_missing + sum(s.count for s in self.sentinels)) / self.n_rows
 
 
 @dataclass
@@ -161,7 +169,8 @@ def profile_column(s: pd.Series, col_type: ColumnType) -> ColumnProfile:
         if len(values):
             profile.numeric = numeric_stats(values)
     elif col_type == ColumnType.DATETIME:
-        dates = parse_dates(present)
+        dayfirst = detect_dayfirst(present)
+        dates = parse_dates(present, dayfirst)
         bad = present[dates.isna()].astype(str).value_counts()
         profile.n_non_numeric = int(bad.sum())
         profile.sentinels = [
@@ -170,7 +179,7 @@ def profile_column(s: pd.Series, col_type: ColumnType) -> ColumnProfile:
         dates = dates.dropna()
         if len(dates):
             has_time = bool((dates != dates.dt.normalize()).any())
-            profile.datetime = DatetimeStats(dates.min(), dates.max(), has_time)
+            profile.datetime = DatetimeStats(dates.min(), dates.max(), has_time, dayfirst)
     else:
         text = present.astype(str)
         profile.sentinels = find_text_sentinels(text)
@@ -222,6 +231,10 @@ def find_numeric_sentinels(values: pd.Series) -> list[Sentinel]:
     The fences are computed from the other values, so many copies of the code
     can't stretch the spread enough to hide themselves.
 
+    A repeated negative value in a column that is otherwise never negative is a code
+    too, however wide the data is: -200 in gas concentrations ranging 2-1500 sits
+    inside the fences, but a concentration can't be negative.
+
     Codes come in families (96 and 98, -999 and -998). Once one code clearly
     qualifies, a far-out value that sits closer to it than to the real values
     is part of the same family, even if it appears only once or twice.
@@ -233,27 +246,30 @@ def find_numeric_sentinels(values: pd.Series) -> list[Sentinel]:
     # distinct values are candidates (keeps this fast on large columns).
     edges = pd.concat([counts.head(SENTINEL_EDGE_VALUES), counts.tail(SENTINEL_EDGE_VALUES)])
     edges = edges[~edges.index.duplicated()]
-    far = {}  # value -> (count, side, rest)
+    min_count = max(SENTINEL_MIN_COUNT, SENTINEL_MIN_FRAC * len(values))
+    far = {}  # value -> (count, reason, side)
     for value, count in edges.items():
         rest = values[values != value]
         side = _far_side(value, rest)
+        others = f"{rest.min():g} to {rest.max():g}"
         if side:
-            far[value] = (int(count), side, rest)
+            reason = f"repeats {count}x, far {side} the other values ({others})"
+            far[value] = (int(count), reason, side)
+        elif value < 0 <= rest.min() and count >= min_count:
+            reason = f"repeats {count}x, negative while every other value is >= 0 ({others})"
+            far[value] = (int(count), reason, "below")
 
-    min_count = max(SENTINEL_MIN_COUNT, SENTINEL_MIN_FRAC * len(values))
     codes = [v for v, (count, _, _) in far.items() if count >= min_count]
     if not codes:
         return []
     bulk = values[~values.isin(list(far))]
     found = []
-    for value, (count, side, rest) in far.items():
+    for value, (count, reason, side) in far.items():
         if value not in codes:
             nearest_code = min(codes, key=lambda c: abs(c - value))
             bulk_edge = bulk.max() if side == "above" else bulk.min()
             if abs(value - nearest_code) >= abs(value - bulk_edge):
                 continue  # closer to the real values than to any code: a real extreme
-        others = f"{rest.min():g} to {rest.max():g}"
-        reason = f"repeats {count}x, far {side} the other values ({others})"
         found.append(Sentinel(_plain(value), count, reason))
     found.sort(key=lambda s: s.count, reverse=True)
     return found[:MAX_SENTINELS_PER_COLUMN]
@@ -354,6 +370,15 @@ def find_issues(p: ColumnProfile) -> list[Issue]:
     for s in p.sentinels:
         frac = s.count / p.n_rows
         add("sentinel", Severity.HIGH, f"{s.value!r} may mean missing: {s.reason}", frac)
+    if p.sentinels:
+        effective = p.missing_frac_after_codes
+        if effective >= 0.4:
+            add(
+                "missing",
+                Severity.HIGH,
+                f"{effective:.0%} missing once the codes are marked",
+                effective,
+            )
 
     if p.numeric is not None:
         n = p.n_rows - p.n_missing - sum(s.count for s in p.sentinels)

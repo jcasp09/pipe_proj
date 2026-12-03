@@ -230,3 +230,36 @@ def test_too_few_distinct_dates_raises():
     df = pd.DataFrame({"day": ["2024-01-01"] * 9 + ["2024-01-02"], "y": [0, 1] * 5})
     with pytest.raises(ValueError, match="too few distinct dates"):
         split_data(df, "y", SplitSettings(test_size=0.5, time_column="day"))
+
+
+# ---------- missing codes in the target ----------
+
+
+@pytest.fixture
+def coded_target_df():
+    """UCI Air Quality style: the regression target uses -200 for 'not measured'."""
+    rng = np.random.default_rng(0)
+    y = rng.uniform(0.1, 12, 1000).round(1)
+    y[::5] = -200
+    return pd.DataFrame({"x": rng.normal(0, 1, 1000), "co": y})
+
+
+def test_target_missing_codes_are_detected_and_warned(coded_target_df):
+    info = analyze_target(coded_target_df["co"])
+    assert info.missing_codes == [-200]
+    assert any("-200" in w and "dropped" in w for w in info.warnings)
+    assert info.task == TaskType.REGRESSION
+
+
+def test_rows_with_a_coded_target_are_dropped_from_both_splits(coded_target_df):
+    settings = SplitSettings(target_missing_codes=[-200])
+    result = split_data(coded_target_df, "co", settings)
+    assert result.n_dropped_missing_target == 200
+    assert (result.train["co"] > 0).all() and (result.test["co"] > 0).all()
+
+
+def test_text_codes_in_a_class_target():
+    y = pd.Series(["yes", "no", "?"] * 100)
+    info = analyze_target(y)
+    assert info.missing_codes == ["?"]
+    assert set(info.class_counts) == {"yes", "no"}  # "?" isn't a class

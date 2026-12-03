@@ -239,3 +239,34 @@ def test_text_in_a_date_column_is_reported_as_a_missing_code():
     assert "sentinel" in {
         i.kind for i in profile_dataset(s.to_frame(), infer_schema(s.to_frame())).issues
     }
+
+
+def test_negative_code_in_a_never_negative_column():
+    """UCI Air Quality: -200 sits inside 3x IQR of widely spread concentrations (2-1500),
+    but it's the only negative value, and it repeats."""
+    rng = np.random.default_rng(0)
+    values = pd.Series([*rng.uniform(2, 1500, 1000), *[-200.0] * 50])
+    assert [s.value for s in find_numeric_sentinels(values)] == [-200]
+
+
+def test_negative_values_in_a_signed_column_are_not_codes():
+    """Temperatures go below zero; -5 repeated is just a cold day."""
+    rng = np.random.default_rng(0)
+    values = pd.Series([*rng.uniform(-10, 35, 1000).round(), *[-5.0] * 50])
+    assert find_numeric_sentinels(values) == []
+
+
+def test_mostly_coded_column_is_reported_as_mostly_missing():
+    s = pd.Series([-200.0] * 90 + list(range(1, 11)), name="nmhc")
+    p = profile_column(s, NUM)
+    assert p.missing_frac == 0 and p.missing_frac_after_codes == 0.9
+    issues = profile_dataset(s.to_frame(), infer_schema(s.to_frame())).issues
+    assert any(i.kind == "missing" and "90% missing once" in i.message for i in issues)
+
+
+def test_day_first_dates_are_profiled_with_the_right_range():
+    s = pd.Series(["10/03/2004", "31/03/2004", "04/04/2005"], name="Date")
+    p = profile_column(s, ColumnType.DATETIME)
+    assert p.datetime.dayfirst
+    assert p.datetime.min == pd.Timestamp("2004-03-10")
+    assert p.datetime.max == pd.Timestamp("2005-04-04")

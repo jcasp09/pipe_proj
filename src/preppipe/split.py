@@ -10,6 +10,7 @@ from enum import StrEnum
 import pandas as pd
 from sklearn.model_selection import train_test_split
 
+from preppipe.profile import find_numeric_sentinels, find_text_sentinels
 from preppipe.schema import parse_dates
 
 
@@ -28,6 +29,7 @@ class TargetInfo:
     reason: str
     class_counts: dict | None = None  # classification only
     warnings: list[str] = field(default_factory=list)
+    missing_codes: list = field(default_factory=list)  # e.g. [-200]: these rows have no label
 
 
 @dataclass
@@ -37,6 +39,8 @@ class SplitSettings:
     stratify: bool | None = None  # None = stratify for classification, not regression
     # Split by time instead: the latest test_size share of rows is the test set.
     time_column: str | None = None
+    # Target values that mean "no label" (e.g. -200); those rows are dropped like empty ones.
+    target_missing_codes: list | None = None
 
 
 @dataclass
@@ -53,17 +57,30 @@ class SplitResult:
 
 
 def analyze_target(y: pd.Series) -> TargetInfo:
-    """Detect the task type and summarize the target. Counts only; nothing is fit."""
-    present = y.dropna()
+    """Detect the task type and summarize the target. Counts only; nothing is fit.
+
+    Missing codes in the target (like -200 for "not measured") are detected the same
+    way as in features. Unlike in features they can't be imputed: a row without a real
+    label can't be used to train or to evaluate, so the split drops those rows.
+    """
+    codes = _target_codes(y.dropna())
+    present = y[~y.isin(codes)].dropna()
     if present.nunique() < 2:
         raise ValueError(f"target {y.name!r} has fewer than two distinct values")
 
     task, reason = _detect_task(present)
     info = TargetInfo(task=task, reason=reason)
 
+    info.missing_codes = codes
     n_missing = int(y.isna().sum())
     if n_missing:
         info.warnings.append(f"{n_missing} rows have no target value and will be dropped")
+    n_coded = int(y.isin(codes).sum())
+    if n_coded:
+        info.warnings.append(
+            f"{n_coded} rows ({n_coded / len(y):.1%}) have {codes} as the target, which looks "
+            "like a missing-value code; these rows have no real label and will be dropped"
+        )
 
     if task == TaskType.CLASSIFICATION:
         counts = present.value_counts()
@@ -103,7 +120,8 @@ def split_data(
     else:
         if target not in df.columns:
             raise KeyError(f"target column {target!r} not found")
-        has_target = df[target].notna()
+        codes = settings.target_missing_codes or []
+        has_target = df[target].notna() & ~df[target].isin(codes)
         n_dropped = int((~has_target).sum())
         df = df[has_target]
 
@@ -170,6 +188,14 @@ def _time_split(df: pd.DataFrame, column: str, test_size: float):
             "few distinct dates to split by time"
         )
     return df[~is_test], df[is_test], cutoff, int((~has_time).sum())
+
+
+def _target_codes(present: pd.Series) -> list:
+    if pd.api.types.is_bool_dtype(present):
+        return []
+    if pd.api.types.is_numeric_dtype(present):
+        return [s.value for s in find_numeric_sentinels(present.astype(float))]
+    return [s.value for s in find_text_sentinels(present.astype(str))]
 
 
 def _detect_task(present: pd.Series) -> tuple[TaskType, str]:

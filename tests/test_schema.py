@@ -2,7 +2,14 @@ import pandas as pd
 import pytest
 
 from preppipe.io import load_csv
-from preppipe.schema import ColumnType, infer_column, infer_schema, suggest_exclusions
+from preppipe.schema import (
+    ColumnType,
+    detect_dayfirst,
+    infer_column,
+    infer_schema,
+    parse_dates,
+    suggest_exclusions,
+)
 
 
 def col(values, name="x"):
@@ -137,3 +144,51 @@ def test_load_then_infer_credit_like_file(write_csv):
     }
     assert schema["MonthlyIncome"].missing_frac == pytest.approx(0.2)
     assert suggest_exclusions(schema) == {"Unnamed: 0": "ID-like (no predictive meaning)"}
+
+
+# ---------- lessons from the real datasets ----------
+
+
+def test_number_like_codes_are_categorical():
+    """ICD-9 diagnoses (UCI Diabetes): mostly "250.83"-style, plus many letter codes."""
+    codes = [str(250 + i % 50) for i in range(950)] + [f"V{i}" for i in range(50)]
+    info = infer_column(pd.Series(codes, name="diag_1"))
+    assert info.type == ColumnType.CATEGORICAL
+    assert "codes" in info.reason
+
+
+def test_numbers_with_a_few_placeholders_stay_numeric():
+    values = [str(i) for i in range(950)] + ["?"] * 40 + ["NA"] * 10
+    assert infer_column(pd.Series(values, name="x")).type == ColumnType.NUMERIC
+
+
+@pytest.mark.parametrize(
+    "name, values, expected",
+    [
+        pytest.param("admission_type_id", [1, 2, 3, 5, 6] * 40, ColumnType.CATEGORICAL, id="codes"),
+        pytest.param("user_id", list(range(200)), ColumnType.ID, id="real-id"),
+        pytest.param("admissions", [1, 2, 3, 5, 6] * 40, ColumnType.NUMERIC, id="no-id-name"),
+    ],
+)
+def test_id_named_integer_codes(name, values, expected):
+    assert infer_column(pd.Series(values, name=name)).type == expected
+
+
+@pytest.mark.parametrize(
+    "values, expected",
+    [
+        pytest.param(["10/03/2004", "31/03/2004"], True, id="day-over-12-first"),
+        pytest.param(["03/10/2004", "03/31/2004"], False, id="day-over-12-second"),
+        pytest.param(["01/02/2004", "03/04/2004"], False, id="ambiguous-keeps-default"),
+        pytest.param(["2004-03-10", "2004-03-31"], False, id="iso"),
+        pytest.param(["10.03.04", "31.03.04"], True, id="dots-short-year"),
+    ],
+)
+def test_detect_dayfirst(values, expected):
+    assert detect_dayfirst(pd.Series(values)) == expected
+
+
+def test_parse_dates_reads_day_first_dates_correctly():
+    """pandas alone would read 10/03/2004 as October 3."""
+    parsed = parse_dates(pd.Series(["10/03/2004", "31/03/2004"]))
+    assert parsed.tolist() == [pd.Timestamp("2004-03-10"), pd.Timestamp("2004-03-31")]
