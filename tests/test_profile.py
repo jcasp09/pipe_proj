@@ -129,6 +129,36 @@ def test_many_copies_of_a_code_cannot_hide_it():
     assert [s.value for s in find_numeric_sentinels(values)] == [-999]
 
 
+def gmsc_late_counts(n_96=2):
+    """Shaped like Give Me Some Credit's past-due counts: >75% zeros, a long thin tail,
+    98 as a frequent code and 96 as a rare one."""
+    counts = {0: 10500, 1: 1300, 2: 380, 3: 140, 4: 60, 5: 25, 7: 5, 9: 2, 13: 1, 96: n_96, 98: 21}
+    return pd.Series([v for v, k in counts.items() for _ in range(k)], dtype=float)
+
+
+def test_codes_in_a_mostly_zero_count_column():
+    """Q1 = Q3 = 0 here, so an IQR fence can't work; the 1-99 percentile range does."""
+    found = find_numeric_sentinels(gmsc_late_counts())
+    assert [s.value for s in found] == [98, 96]
+
+
+def test_a_rare_code_is_only_found_next_to_a_frequent_one():
+    """96 alone (2 copies) is too rare to call a code; next to 98 it's family."""
+    values = gmsc_late_counts()
+    assert find_numeric_sentinels(values[values != 98]) == []
+
+
+def test_real_tail_values_are_not_family_codes():
+    """13 is far out too, but closer to the real values than to 98."""
+    assert 13 not in {s.value for s in find_numeric_sentinels(gmsc_late_counts())}
+
+
+def test_mostly_zero_column_reports_no_iqr_outliers():
+    values = gmsc_late_counts()
+    p = profile_column(values[values < 90], NUM)
+    assert p.numeric.n_outliers == 0  # not "every non-zero value is an outlier"
+
+
 def test_text_sentinels_ignore_case_and_spaces():
     s = pd.Series(["NY", "unknown", " ? ", "Unknown/Invalid", "LA"])
     assert {x.value for x in find_text_sentinels(s)} == {"unknown", " ? ", "Unknown/Invalid"}

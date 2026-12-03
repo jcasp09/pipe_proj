@@ -196,7 +196,9 @@ def numeric_stats(values: pd.Series) -> NumericStats:
         skew=0.0 if pd.isna(skew) else float(skew),  # NaN for a constant column
         n_zero=int((values == 0).sum()),
         n_negative=int((values < 0).sum()),
-        n_outliers=int(((values < low) | (values > high)).sum()),
+        # With Q1 == Q3 (e.g. a count column that is mostly 0) every other value would be
+        # an "outlier"; the IQR rule says nothing useful there, so report none.
+        n_outliers=0 if q1 == q3 else int(((values < low) | (values > high)).sum()),
         lower_fence=float(low),
         upper_fence=float(high),
     )
@@ -218,7 +220,11 @@ def find_numeric_sentinels(values: pd.Series) -> list[Sentinel]:
 
     A genuine extreme value is usually unique; a missing code repeats exactly.
     The fences are computed from the other values, so many copies of the code
-    can't stretch the IQR enough to hide themselves.
+    can't stretch the spread enough to hide themselves.
+
+    Codes come in families (96 and 98, -999 and -998). Once one code clearly
+    qualifies, a far-out value that sits closer to it than to the real values
+    is part of the same family, even if it appears only once or twice.
     """
     if len(values) < SENTINEL_MIN_COUNT:
         return []
@@ -227,23 +233,52 @@ def find_numeric_sentinels(values: pd.Series) -> list[Sentinel]:
     # distinct values are candidates (keeps this fast on large columns).
     edges = pd.concat([counts.head(SENTINEL_EDGE_VALUES), counts.tail(SENTINEL_EDGE_VALUES)])
     edges = edges[~edges.index.duplicated()]
-    min_count = max(SENTINEL_MIN_COUNT, SENTINEL_MIN_FRAC * len(values))
-    found = []
-    for value, count in edges[edges >= min_count].items():
+    far = {}  # value -> (count, side, rest)
+    for value, count in edges.items():
         rest = values[values != value]
-        if rest.nunique() < 2:
-            continue
-        q1, q3 = rest.quantile([0.25, 0.75])
-        iqr = q3 - q1
-        if iqr == 0:
-            continue
-        if value < q1 - SENTINEL_FENCE * iqr or value > q3 + SENTINEL_FENCE * iqr:
-            side = "below" if value < q1 else "above"
-            others = f"{rest.min():g} to {rest.max():g}"
-            reason = f"repeats {count}x, far {side} the other values ({others})"
-            found.append(Sentinel(_plain(value), int(count), reason))
+        side = _far_side(value, rest)
+        if side:
+            far[value] = (int(count), side, rest)
+
+    min_count = max(SENTINEL_MIN_COUNT, SENTINEL_MIN_FRAC * len(values))
+    codes = [v for v, (count, _, _) in far.items() if count >= min_count]
+    if not codes:
+        return []
+    bulk = values[~values.isin(list(far))]
+    found = []
+    for value, (count, side, rest) in far.items():
+        if value not in codes:
+            nearest_code = min(codes, key=lambda c: abs(c - value))
+            bulk_edge = bulk.max() if side == "above" else bulk.min()
+            if abs(value - nearest_code) >= abs(value - bulk_edge):
+                continue  # closer to the real values than to any code: a real extreme
+        others = f"{rest.min():g} to {rest.max():g}"
+        reason = f"repeats {count}x, far {side} the other values ({others})"
+        found.append(Sentinel(_plain(value), count, reason))
     found.sort(key=lambda s: s.count, reverse=True)
     return found[:MAX_SENTINELS_PER_COLUMN]
+
+
+def _far_side(value: float, rest: pd.Series) -> str | None:
+    """'above' / 'below' if value is far outside the rest of the data, else None.
+
+    Far = beyond SENTINEL_FENCE x IQR from the quartiles. Count columns are often
+    mostly zeros, so the IQR is 0 (Q1 = Q3 = 0); then the 1st-99th percentile
+    range measures the spread instead.
+    """
+    if rest.nunique() < 2:
+        return None
+    q1, q3 = rest.quantile([0.25, 0.75])
+    if q3 == q1:
+        q1, q3 = rest.quantile([0.01, 0.99])
+    spread = q3 - q1
+    if spread == 0:
+        return None
+    if value > q3 + SENTINEL_FENCE * spread:
+        return "above"
+    if value < q1 - SENTINEL_FENCE * spread:
+        return "below"
+    return None
 
 
 def find_isolated_zero(values: pd.Series) -> list[Sentinel]:
