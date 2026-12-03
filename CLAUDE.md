@@ -58,7 +58,7 @@ Stage 3 — analyze (training split only): 8. Profile: stats, percentiles (1/5/2
 sentinel values → ranked issue list 9. Correlation: Pearson/Spearman (numeric), Cramér's V (categorical), correlation ratio
 (mixed); target correlation; multicollinearity and leakage warnings
 
-Stage 4 — clean: 10. Stateless fixes (confirm sentinel → missing, etc.) 11. Per-column strategies with smart defaults and before/after previews 12. Compile recipe → unfitted pipeline; fit a copy on the training split 13. Transform the test set 14. (Optional) impact check: cross-validated baseline model, raw vs. cleaned
+Stage 4 — clean: 10. Stateless fixes (confirm sentinel → missing, etc.) 11. Per-column strategies with smart defaults 12. Compile recipe → unfitted pipeline; fit a copy on the training split 13. Transform the test set 14. (Optional) impact check: cross-validated baseline model, raw vs. cleaned
 
 Stage 5 — export:
 
@@ -67,13 +67,11 @@ Stage 5 — export:
 - fitted pipeline `.joblib`
 - `train_clean` / `test_clean` (Parquet or CSV)
 - API: `POST /pipelines/{id}/transform`, `GET /pipelines/{id}/recipe`, `GET /pipelines/{id}/schema`
-- (Optional) "refit on all data" for deployment only
 
 ## Tech stack
 
 - Python 3.11+, pandas (core), scikit-learn (`Pipeline`, `ColumnTransformer`,
   `set_output(transform="pandas")` so outputs keep feature names)
-- Polars or DuckDB for fast loading/profiling of large files (add once the core works)
 - Streamlit for the UI, FastAPI for the API, Plotly for charts
 - pytest for tests
 
@@ -121,11 +119,14 @@ Never commit data files.
 1. **MVP:** upload → target → split → profile (numeric + categorical) → per-column
    imputation/outlier/scaling/encoding choices → recipe + unfitted/fitted pipeline + clean data downloads
 2. Correlation tab, header/type confirmation, sentinel detection, datetime handling
-3. FastAPI transform endpoint with input schema validation; large-data path (Polars/DuckDB,
-   sampling for interactive EDA); performance benchmarks
-4. Impact check (raw vs. cleaned CV score), refit-on-all-data, polish
+3. Real datasets end to end (fix what breaks); FastAPI transform endpoint with input schema
+   validation; Parquet upload + row sampling for large files (only if NYC Taxi is demoed)
+4. Impact check (raw vs. cleaned CV score), detection accuracy on the synthetic dataset, polish
 
 ## Out of scope
 
 Images, raw free text, multi-table joins, model training/tuning (beyond the optional impact
 check), resampling for imbalance (mention only: apply to training folds during modeling).
+
+Cut to focus on the final demo: Polars/DuckDB loading, performance benchmarks, per-column
+before/after previews, "refit on all data" export, sin/cos (cyclical) date encoding.
