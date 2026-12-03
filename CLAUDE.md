@@ -23,7 +23,6 @@ experience structuring larger apps. When you write code:
 ## Core design rules (do not break these)
 
 1. **The user uploads the full labeled dataset; the app does the train/test split.**
-   Optionally the user may upload a predefined train and test file instead.
 2. **The test set is never used for EDA or fitting.** After the split it is only ever transformed.
 3. **Stateful steps are fit on the training split only** (imputation values, scaling, percentile
    caps, encodings). The API only _transforms_; it never refits.
@@ -129,4 +128,6 @@ Images, raw free text, multi-table joins, model training/tuning (beyond the opti
 check), resampling for imbalance (mention only: apply to training folds during modeling).
 
 Cut to focus on the final demo: Polars/DuckDB loading, performance benchmarks, per-column
-before/after previews, "refit on all data" export, sin/cos (cyclical) date encoding.
+before/after previews, "refit on all data" export, sin/cos (cyclical) date encoding, uploading a
+predefined train/test pair (Give Me Some Credit's `cs-test.csv` has no labels: it's used as
+unlabeled "new data" for the API demo instead).
