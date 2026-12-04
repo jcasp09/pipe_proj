@@ -4,7 +4,7 @@
 
 A course project (Big Data Analytics, master's in ML): a web app that helps users perform
 **data cleaning, EDA and correlation analysis** on their own tabular datasets, then gives them
-a **leakage-safe preprocessing pipeline** — as downloads and through an API — ready for modeling.
+a **leakage-safe preprocessing pipeline** — as downloads — ready for modeling.
 
 Practical problem it addresses: data preparation is slow and error-prone, and mistakes
 (data leakage, inconsistent preprocessing between training and production) silently hurt models.
@@ -25,13 +25,13 @@ experience structuring larger apps. When you write code:
 1. **The user uploads the full labeled dataset; the app does the train/test split.**
 2. **The test set is never used for EDA or fitting.** After the split it is only ever transformed.
 3. **Stateful steps are fit on the training split only** (imputation values, scaling, percentile
-   caps, encodings). The API only _transforms_; it never refits.
+   caps, encodings). New data is only _transformed_ by the fitted pipeline; it never refits.
 4. **The recipe stores strategies, never learned values.**
    Yes: `"impute": "median"`, `"clip": {"upper_percentile": 99}`.
    No: `"impute_value": 5400`, `"clip_upper": 4980`.
 5. **Two pipelines are exported from one recipe:**
    - _unfitted_ — for the user's cross-validation (refits inside each fold, no leakage)
-   - _fitted_ on the full training split — for test evaluation, inference and the API
+   - _fitted_ on the full training split — for test evaluation and inference
 6. **Row-dropping (dedup, removing rows) is training-data preparation only.**
    `transform` must return exactly one output row per input row; outliers are capped, not dropped.
 7. **The model is not part of the pipeline.** We output everything right before the model.
@@ -65,13 +65,12 @@ Stage 5 — export:
 - unfitted pipeline `.joblib` + stratified CV code snippet
 - fitted pipeline `.joblib`
 - `train_clean` / `test_clean` (Parquet or CSV)
-- API: `POST /pipelines/{id}/transform`, `GET /pipelines/{id}/recipe`, `GET /pipelines/{id}/schema`
 
 ## Tech stack
 
 - Python 3.11+, pandas (core), scikit-learn (`Pipeline`, `ColumnTransformer`,
   `set_output(transform="pandas")` so outputs keep feature names)
-- Streamlit for the UI, FastAPI for the API, Plotly for charts
+- Streamlit for the UI, Plotly for charts
 - pytest for tests
 
 ## Planned repo layout
@@ -92,14 +91,13 @@ preppipe/
     export.py        # fit on train, transform splits, write/zip the export bundle
     synthetic.py     # sample dataset with known injected problems (demo + tests)
   app/streamlit_app.py
-  api/main.py
   tests/
   notebooks/         # scratch exploration only; imports from src/preppipe
   data/              # gitignored
 ```
 
-Core logic lives in `src/preppipe` and must not import Streamlit or FastAPI,
-so the UI, API, and tests all share it.
+Core logic lives in `src/preppipe` and must not import Streamlit,
+so the UI and tests share it.
 
 ## Demo / test datasets
 
@@ -118,8 +116,8 @@ Never commit data files.
 1. **MVP:** upload → target → split → profile (numeric + categorical) → per-column
    imputation/outlier/scaling/encoding choices → recipe + unfitted/fitted pipeline + clean data downloads
 2. Correlation tab, header/type confirmation, sentinel detection, datetime handling
-3. Real datasets end to end (fix what breaks); FastAPI transform endpoint with input schema
-   validation; Parquet upload + row sampling for large files (only if NYC Taxi is demoed)
+3. Real datasets end to end (fix what breaks); Parquet upload + row sampling for large files
+   (only if NYC Taxi is demoed)
 4. Impact check (raw vs. cleaned CV score), detection accuracy on the synthetic dataset, polish
 
 ## Out of scope
@@ -129,5 +127,5 @@ check), resampling for imbalance (mention only: apply to training folds during m
 
 Cut to focus on the final demo: Polars/DuckDB loading, performance benchmarks, per-column
 before/after previews, "refit on all data" export, sin/cos (cyclical) date encoding, uploading a
-predefined train/test pair (Give Me Some Credit's `cs-test.csv` has no labels: it's used as
-unlabeled "new data" for the API demo instead).
+predefined train/test pair (Give Me Some Credit's `cs-test.csv` has no labels), the FastAPI
+service (the fitted pipeline `.joblib` is the inference artifact).

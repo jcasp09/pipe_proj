@@ -381,7 +381,7 @@ def fixes_stage(split, schema, profile):
     st.caption(
         "Values that mean *missing* become missing before anything else runs, so no later "
         "step learns from them, and the imputer then fills them. These are fixed rules "
-        "(nothing is learned), so they apply the same way to the test set and the API. "
+        "(nothing is learned), so they apply the same way to the test set and to new data. "
         "Missing codes come pre-filled from the profile; remove any that are real values."
     )
     base = refine_with_profile(default_recipe(schema, split.target, split.task, split.settings),
