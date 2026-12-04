@@ -3,7 +3,7 @@
 From one recipe and one split we produce:
 - recipe.json              strategies only, plus versions and the recipe ID
 - pipeline_unfitted.joblib for the user's own cross-validation (refits per fold)
-- pipeline_fitted.joblib   fit once on the full training split; for test/inference/API
+- pipeline_fitted.joblib   fit once on the full training split; for test/inference
 - train_raw                the training split exactly as the app split it (input for CV)
 - train_clean, test_clean  transformed features + the untouched target column
 - cv_example.py            a ready-to-run cross-validation snippet
@@ -12,8 +12,7 @@ The test set is only ever *transformed* here (rule 2). It's not exported raw:
 the test set stays locked away, and only its cleaned version is handed out.
 
 `export_files` returns {filename: bytes} so the same bundle can be written to a
-folder (`write_exports`), zipped for a Streamlit download (`zip_exports`), or
-served by the API later.
+folder (`write_exports`) or zipped for a Streamlit download (`zip_exports`).
 """
 
 import io

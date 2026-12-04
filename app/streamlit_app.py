@@ -18,6 +18,8 @@ import streamlit as st
 from preppipe.compiler import apply_stateless_fixes, count_marked_missing
 from preppipe.correlation import CorrelationReport, correlation_report
 from preppipe.export import build_exports, zip_exports
+from preppipe.impact import MAX_ROWS as IMPACT_MAX_ROWS
+from preppipe.impact import ImpactResult, impact_check
 from preppipe.io import CANDIDATE_DELIMITERS, load_csv_bytes
 from preppipe.profile import DatasetProfile, profile_dataset
 from preppipe.recipe import (
@@ -59,6 +61,7 @@ def main():
     correlation_stage(split, base)
     recipe = recipe_stage(base)
     if recipe is not None:
+        impact_stage(split, recipe)
         export_stage(split, recipe)
 
 
@@ -530,7 +533,12 @@ def recipe_stage(base):
             "clip_lower": st.column_config.NumberColumn("clip lower %", min_value=0, max_value=100),
             "clip_upper": st.column_config.NumberColumn("clip upper %", min_value=0, max_value=100),
             "scale": st.column_config.SelectboxColumn(options=["standard", "minmax", "robust"]),
-            "encode": st.column_config.SelectboxColumn(options=["onehot", "ordinal"]),
+            "encode": st.column_config.SelectboxColumn(
+                options=["onehot", "onehot_top", "ordinal"],
+                help="onehot_top: one column for each of the 20 most frequent categories, "
+                "plus one shared by the rest. ordinal: one integer per category (fine for "
+                "tree models; linear models read the arbitrary order as meaningful).",
+            ),
         },
         disabled=["column", "type"],
         hide_index=True,
@@ -550,11 +558,52 @@ def recipe_stage(base):
     return recipe
 
 
+def impact_stage(split, recipe):
+    st.header("10. Impact check")
+    if recipe.target is None:
+        st.info("The impact check compares model scores, so it needs a target.")
+        return
+    st.caption(
+        "Does the cleaning help a model? A simple baseline model is cross-validated on the "
+        "training split twice: once with only the minimum preparation needed to run (codes "
+        "like -200 or 98 left in, no capping, dates left out), once with this recipe's "
+        "pipeline. Same columns, folds and model, so the difference comes from the "
+        "preparation. The pipeline is refit inside every fold, and the test set stays unused."
+    )
+    key = (state.split_number, recipe.recipe_id)
+    stored = state.get("_impact")
+    if st.button("Run impact check", key="run_impact"):
+        rows = min(len(split.train), IMPACT_MAX_ROWS)
+        with st.spinner(f"Cross-validating on {rows:,} training rows..."):
+            stored = state["_impact"] = (key, impact_check(recipe, split.train))
+    if stored is None or stored[0] != key:
+        return  # not run yet, or run for an older recipe/split
+    result: ImpactResult = stored[1]
+
+    left, right = st.columns(2)
+    left.metric(f"Raw: {result.metric_name}", f"{result.raw:.3f}")
+    right.metric(
+        f"Cleaned: {result.metric_name}", f"{result.clean:.3f}", delta=f"{result.gain:+.3f}"
+    )
+    st.caption(
+        f"{result.model}, {len(result.raw_scores)}-fold {result.cv}, "
+        f"{result.n_rows_used:,} training rows. A linear model is used on purpose: it's "
+        "sensitive to data quality, so it shows what the cleaning changes (tree models "
+        "would usually show a smaller gap)."
+    )
+    folds = pd.DataFrame(
+        {"raw": result.raw_scores, "cleaned": result.clean_scores},
+        index=pd.RangeIndex(1, len(result.raw_scores) + 1, name="fold"),
+    )
+    with st.expander("Score per fold"):
+        st.dataframe(folds.round(3), width="stretch")
+
+
 # ---------- Stage 5: export ----------
 
 
 def export_stage(split, recipe):
-    st.header("10. Pipeline and export")
+    st.header("11. Pipeline and export")
     exports = cached(
         ("exports", state.split_number, recipe.recipe_id),
         lambda: build_exports(recipe, split.train, split.test),

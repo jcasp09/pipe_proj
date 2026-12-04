@@ -13,6 +13,7 @@ import pytest
 from preppipe.compiler import apply_stateless_fixes
 from preppipe.correlation import correlation_report
 from preppipe.export import build_exports
+from preppipe.impact import impact_check
 from preppipe.io import load_csv
 from preppipe.profile import profile_dataset
 from preppipe.recipe import default_recipe, refine_with_profile
@@ -89,6 +90,12 @@ def test_credit_finds_its_known_problems(credit):
     assert codes(credit, "age") == {0}
     assert credit.split.stratified
     assert_clean_export(credit)
+
+
+def test_credit_cleaning_improves_the_baseline(credit):
+    """Marking 96/98 and capping DebtRatio: ROC-AUC about 0.69 -> 0.80 (a slide number)."""
+    result = impact_check(credit.recipe, credit.split.train)
+    assert result.gain > 0.05
 
 
 # ---------- UCI Air Quality ----------

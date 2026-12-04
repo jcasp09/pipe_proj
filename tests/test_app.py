@@ -41,7 +41,7 @@ def test_starts_with_only_the_load_stage(app):
 
 def test_full_flow_on_the_sample_dataset(app):
     at = split_sample(app)
-    assert headers(at)[-1] == "10. Pipeline and export"
+    assert headers(at)[-1] == "11. Pipeline and export"
     assert "locked away" in at.success[1].value  # the split summary
     assert len(at.get("download_button")) == 1
 
@@ -72,7 +72,7 @@ def test_regression_target_disables_stratify(app):
 
 def test_no_target_still_exports(app):
     at = split_sample(app, target="(no target)")
-    assert headers(at)[-1] == "10. Pipeline and export"
+    assert headers(at)[-1] == "11. Pipeline and export"
 
 
 def test_csv_upload_with_semicolons_and_decimal_commas(app):
@@ -113,4 +113,19 @@ def test_time_split_on_the_sample(app):
     app.button(key="do_split").click().run()
     assert not app.exception
     assert "by time: test starts at" in app.success[1].value
-    assert headers(app)[-1] == "10. Pipeline and export"
+    assert headers(app)[-1] == "11. Pipeline and export"
+
+
+def test_impact_check_runs_on_request(app):
+    at = split_sample(app)
+    assert not at.metric  # nothing runs until the button is clicked (it takes a few seconds)
+    at.button(key="run_impact").click().run()
+    assert not at.exception, at.exception
+    raw, cleaned = (m.label for m in at.metric)
+    assert raw == "Raw: ROC-AUC" and cleaned == "Cleaned: ROC-AUC"
+
+
+def test_impact_check_needs_a_target(app):
+    at = split_sample(app, target="(no target)")
+    assert "10. Impact check" in headers(at)
+    assert "run_impact" not in [b.key for b in at.button]
