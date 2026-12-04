@@ -45,7 +45,7 @@ experience structuring larger apps. When you write code:
 
 Stage 1 — load & set up (full dataset, nothing is fit):
 
-1. Upload CSV or Parquet
+1. Upload a CSV
 2. Confirm header row (headers are not guaranteed in CSVs; detect and let the user confirm)
 3. Confirm inferred column types (numeric / categorical / datetime / ID / text)
 4. Choose target (or none) → detect task type, show class distribution / imbalance warning
@@ -106,7 +106,6 @@ so the UI and tests share it.
 | Give Me Some Credit (Kaggle competition) | Finance        | ~150k rows; missing income; 96/98 sentinel codes; age 0; ~7% positive class |
 | UCI Air Quality                          | Environment    | missing coded as -200; semicolon delimiter; date/time columns               |
 | UCI Diabetes 130-US Hospitals            | Healthcare     | "?" as missing; many categoricals; ID columns                               |
-| NYC TLC Taxi Trips                       | Transportation | millions of rows, Parquet; negative fares, zero distances                   |
 | Synthetic                                | Generated      | known injected issues, for measuring detection accuracy                     |
 
 Never commit data files.
@@ -116,8 +115,7 @@ Never commit data files.
 1. **MVP:** upload → target → split → profile (numeric + categorical) → per-column
    imputation/outlier/scaling/encoding choices → recipe + unfitted/fitted pipeline + clean data downloads
 2. Correlation tab, header/type confirmation, sentinel detection, datetime handling
-3. Real datasets end to end (fix what breaks); Parquet upload + row sampling for large files
-   (only if NYC Taxi is demoed)
+3. Real datasets end to end (fix what breaks)
 4. Impact check (raw vs. cleaned CV score), detection accuracy on the synthetic dataset, polish
 
 ## Out of scope
@@ -128,4 +126,5 @@ check), resampling for imbalance (mention only: apply to training folds during m
 Cut to focus on the final demo: Polars/DuckDB loading, performance benchmarks, per-column
 before/after previews, "refit on all data" export, sin/cos (cyclical) date encoding, uploading a
 predefined train/test pair (Give Me Some Credit's `cs-test.csv` has no labels), the FastAPI
-service (the fitted pipeline `.joblib` is the inference artifact).
+service (the fitted pipeline `.joblib` is the inference artifact), Parquet upload and the NYC
+Taxi dataset (three real datasets already cover three domains).
