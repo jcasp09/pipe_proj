@@ -8,7 +8,12 @@ from sklearn.model_selection import StratifiedKFold, cross_val_score
 from sklearn.pipeline import make_pipeline
 from sklearn.utils.validation import check_is_fitted
 
-from preppipe.compiler import apply_stateless_fixes, compile_recipe, count_marked_missing
+from preppipe.compiler import (
+    TOP_CATEGORIES,
+    apply_stateless_fixes,
+    compile_recipe,
+    count_marked_missing,
+)
 from preppipe.profile import profile_dataset
 from preppipe.recipe import (
     Clip,
@@ -120,7 +125,7 @@ def test_columns_with_the_same_step_share_one_block():
 
 
 @pytest.mark.parametrize("scale", ["standard", "minmax", "robust", None])
-@pytest.mark.parametrize("encode", ["onehot", "ordinal", None])
+@pytest.mark.parametrize("encode", ["onehot", "onehot_top", "ordinal", None])
 def test_every_option_compiles_and_runs(scale, encode, train):
     recipe = Recipe(
         columns={
@@ -130,6 +135,21 @@ def test_every_option_compiles_and_runs(scale, encode, train):
     )
     out = compile_recipe(recipe).fit_transform(train)
     assert len(out) == len(train)
+
+
+def test_onehot_top_keeps_frequent_categories_and_lumps_the_rest():
+    # 50 codes with different counts: c0 is the most frequent (100 rows), c49 the rarest
+    codes = [f"c{i}" for i in range(50) for _ in range(100 - 2 * i)]
+    train = pd.DataFrame({"code": codes})
+    recipe = Recipe(columns={"code": ColumnStep(CAT, impute="most_frequent", encode="onehot_top")})
+    pipeline = compile_recipe(recipe).fit(train)
+
+    out = pipeline.transform(pd.DataFrame({"code": ["c0", "c45", "never_seen"]}))
+    assert out.shape[1] == TOP_CATEGORIES + 1  # top 20 + one shared "infrequent" column
+    assert "code_c45" not in out.columns  # no column for a rare code
+    other = [c for c in out.columns if "infrequent" in c]
+    assert out[other[0]].tolist() == [0, 1, 1]  # a rare and an unseen code share it
+    assert out.sum(axis=1).tolist() == [1, 1, 1]  # still exactly one 1 per row
 
 
 def test_step_with_nothing_to_do_passes_column_through(train):

@@ -29,7 +29,7 @@ READABLE_FORMATS = {1, 2, 3, 4}
 NUMERIC_IMPUTE = {"mean", "median", "most_frequent", "constant"}
 CATEGORICAL_IMPUTE = {"most_frequent", "constant"}
 SCALERS = {"standard", "minmax", "robust"}
-ENCODERS = {"onehot", "ordinal"}
+ENCODERS = {"onehot", "onehot_top", "ordinal"}
 CLIP_SUGGEST_FRAC = 0.02  # suggest capping when at least this share is beyond the IQR fences
 MISSING_CATEGORY_FRAC = 0.05  # categoricals missing this often get "(missing)" as a category
 MISSING_CATEGORY = "(missing)"
@@ -208,8 +208,8 @@ def default_recipe(
 ) -> Recipe:
     """Smart defaults: impute + scale numerics, impute + one-hot encode categoricals.
 
-    Imputation is on even for columns without missing values: data sent to the
-    API later may have gaps that the training split didn't.
+    Imputation is on even for columns without missing values: new data passed
+    through the fitted pipeline later may have gaps that the training split didn't.
     """
     drop = {name: reason for name, reason in suggest_exclusions(schema).items() if name != target}
     columns = {}
@@ -323,7 +323,9 @@ def refine_with_profile(recipe: Recipe, profile: DatasetProfile) -> Recipe:
     - day-first dates   -> read them day-first ("10/03/2004" is 10 March)
     - outliers (>=2%)   -> cap at the 1st/99th percentile on the side(s) that have them
     - strongly skewed   -> robust scaling instead of standard
-    - many categories   -> ordinal instead of one-hot (avoids hundreds of columns)
+    - many categories   -> one-hot for the 20 most frequent, the rest share one column
+                           (avoids hundreds of columns; ordinal codes like 0..700 would
+                           give the categories a fake order that linear models believe)
     - constant in train -> drop
     - near-empty once codes are marked (>=95%) -> drop
     - categorical often missing (>=5%) -> "(missing)" as its own category instead of
@@ -374,7 +376,7 @@ def refine_with_profile(recipe: Recipe, profile: DatasetProfile) -> Recipe:
             if "skewed" in found and step.scale is not None:
                 step.scale = "robust"
         if step.type == ColumnType.CATEGORICAL and "high_cardinality" in found:
-            step.encode = "ordinal"
+            step.encode = "onehot_top"
         if (
             step.type == ColumnType.CATEGORICAL
             and step.impute == "most_frequent"

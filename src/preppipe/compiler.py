@@ -29,6 +29,7 @@ from preppipe.recipe import ColumnStep, Recipe, _step_to_dict
 from preppipe.schema import ColumnType
 from preppipe.transformers import DateFeatures, MissingValueMarker, PercentileClipper
 
+TOP_CATEGORIES = 20  # onehot_top: columns for the 20 most frequent categories + one 'other'
 SCALER_CLASSES = {"standard": StandardScaler, "minmax": MinMaxScaler, "robust": RobustScaler}
 
 
@@ -86,6 +87,15 @@ def build_column_pipeline(step: ColumnStep) -> Pipeline | str:
     if step.encode == "onehot":
         # Unseen categories at transform time become all-zero rows instead of an error.
         steps.append(("encode", OneHotEncoder(handle_unknown="ignore", sparse_output=False)))
+    elif step.encode == "onehot_top":
+        # Which categories are frequent is learned from the training split. Rarer ones,
+        # and ones never seen in training, share one "infrequent" column.
+        encoder = OneHotEncoder(
+            handle_unknown="infrequent_if_exist",
+            max_categories=TOP_CATEGORIES + 1,  # sklearn counts the "other" column too
+            sparse_output=False,
+        )
+        steps.append(("encode", encoder))
     elif step.encode == "ordinal":
         steps.append(
             ("encode", OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1))

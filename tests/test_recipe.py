@@ -276,9 +276,9 @@ def test_refine_uses_robust_scaling_for_skewed_columns():
     assert profiled_recipe(df).columns["x"].scale == "robust"
 
 
-def test_refine_uses_ordinal_for_many_categories():
+def test_refine_uses_top_categories_for_many_categories():
     df = pd.DataFrame({"zip": [f"z{i % 80}" for i in range(800)], "x": range(800)})
-    assert profiled_recipe(df).columns["zip"].encode == "ordinal"
+    assert profiled_recipe(df).columns["zip"].encode == "onehot_top"
 
 
 def test_refine_marks_the_sample_datasets_codes_as_missing():
